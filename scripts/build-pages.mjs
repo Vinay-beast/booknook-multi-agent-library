@@ -7,12 +7,12 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const output = path.join(root, 'dist');
 const env = {
     ...process.env,
-    VITE_BASE_PATH: process.env.VITE_BASE_PATH || '/new/',
+    VITE_BASE_PATH: process.env.VITE_BASE_PATH || '/booknook-multi-agent-library/',
     VITE_API_URL: process.env.VITE_API_URL || 'https://project-backend-zt54.onrender.com/api',
 };
 
 if (!/^\/(?:[A-Za-z0-9_-]+\/)*$/.test(env.VITE_BASE_PATH)) {
-    throw new Error('VITE_BASE_PATH must be a path such as /new/ or /.');
+    throw new Error('VITE_BASE_PATH must be a path such as /booknook-multi-agent-library/ or /.');
 }
 const api = new URL(env.VITE_API_URL);
 if (!['http:', 'https:'].includes(api.protocol) || !api.pathname.endsWith('/api')) {

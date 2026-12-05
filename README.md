@@ -1,8 +1,8 @@
-# BookNook
+# BookNook — Multi-Agent Reading, Visualization and E-Library System
 
 An online bookstore where users can buy, rent and gift books, read them online, and get book recommendations. It also supports searching for a book from an image and includes an admin panel for managing books and orders.
 
-[Visit BookNook](https://vinay-beast.github.io/new/) | [Old frontend](https://vinay-beast.github.io/new/legacy/)
+[Visit BookNook](https://vinay-beast.github.io/booknook-multi-agent-library/) | [Old frontend](https://vinay-beast.github.io/booknook-multi-agent-library/legacy/)
 
 ## Built with
 
