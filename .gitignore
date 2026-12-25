@@ -5,6 +5,7 @@ build/
 coverage/
 
 # Local credentials and environment files
+backend/.render-check.json
 .env
 .env.*
 *serviceAccount*.json

@@ -12,7 +12,9 @@ const TABS = [
 ];
 
 export default function ProfilePage() {
-    const { token, user, setUser } = useStore();
+    const token = useStore(s => s.token);
+    const user = useStore(s => s.user);
+    const setUser = useStore(s => s.setUser);
     const [tab, setTab] = useState('profile');
     const [profile, setProfile] = useState({ name: user?.name || '', email: user?.email || '', phone: user?.phone || '', bio: user?.bio || '' });
     const [picLoading, setPicLoading] = useState(false);

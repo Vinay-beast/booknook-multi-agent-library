@@ -1,14 +1,8 @@
-// ============================================
-// BOOK SEARCH API - SIMPLIFIED AI PIPELINE
-// Uses OCR + Groq AI to identify books
-// Then checks database for availability
-// ============================================
-
+const trace = require('../services/log');
+const pageSearch = require('../services/pageSearch');
 const router = require('express').Router();
 const multer = require('multer');
-const { DocumentAnalysisClient } = require('@azure/ai-form-recognizer');
-const { AzureKeyCredential } = require('@azure/search-documents');
-const https = require('https');
+const groq = require('../services/groqClient');
 const pool = require('../config/database');
 
 // Multer config for image uploads
@@ -25,29 +19,12 @@ const upload = multer({
     }
 });
 
-// ============================================
-// AZURE DOCUMENT INTELLIGENCE (OCR)
-// ============================================
-
-const documentClient = new DocumentAnalysisClient(
-    process.env.AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT,
-    new AzureKeyCredential(process.env.AZURE_DOCUMENT_INTELLIGENCE_KEY)
-);
-
-// Groq API Config
-const GROQ_API_KEY = process.env.GROQ_API_KEY;
-const GROQ_API_URL = 'api.groq.com';
-const groqConfig = require('../config/groq');
-
-// ============================================
-// AGENT DEFINITIONS
-// ============================================
-
 const AGENTS = {
     OCR: {
         name: '🖼️ OCR Agent',
-        role: 'Extract text from uploaded image using Azure Document Intelligence'
+        role: 'Read a page with Azure or local English OCR'
     },
+    PAGE_INDEX: { name: 'Page index', role: 'Search Azure AI Search and PostgreSQL before guessing' },
     BOOK_IDENTIFIER: {
         name: '📚 Book Identifier Agent',
         role: 'Identify the book from extracted text',
@@ -73,19 +50,8 @@ RESPOND ONLY WITH VALID JSON:
 {"book_title": "...", "author": "...", "confidence": 85, "reasoning": "..."}`
     },
     RESPONSE: {
-        name: '🤖 Response Agent',
-        role: 'Generate user-friendly response',
-        systemPrompt: `You are a friendly assistant. Generate a helpful response about the book identification.
-
-Given the book identification result and database match status, create a friendly message.
-
-If book is available: Encourage the user to check it out and mention it's available for purchase.
-If book is not available: Politely inform that we identified the book but don't have it in our collection.
-
-Keep it brief and friendly (2-3 sentences max).
-
-RESPOND ONLY WITH VALID JSON:
-{"message": "...", "recommendation": "..."}`
+        name: 'Search result',
+        role: 'Report the source, catalog availability and matched page'
     }
 };
 
@@ -94,320 +60,56 @@ RESPOND ONLY WITH VALID JSON:
 // ============================================
 
 async function callGroqAgent(agentType, userMessage, context = '') {
-    const agent = AGENTS[agentType];
-
-    console.log(`\n${'─'.repeat(50)}`);
-    console.log(`${agent.name} starting...`);
-
-    return new Promise((resolve, reject) => {
-        const requestBody = JSON.stringify({
-            ...groqConfig,
-            messages: [
-                { role: 'system', content: agent.systemPrompt },
-                { role: 'user', content: context ? `${context}\n\n${userMessage}` : userMessage }
-            ],
-            temperature: 0.3,
-            max_tokens: 1024
-        });
-
-        const options = {
-            hostname: GROQ_API_URL,
-            path: '/openai/v1/chat/completions',
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${GROQ_API_KEY}`,
-                'Content-Length': Buffer.byteLength(requestBody)
-            }
-        };
-
-        const req = https.request(options, (res) => {
-            let body = '';
-            res.on('data', chunk => body += chunk);
-            res.on('end', () => {
-                try {
-                    const result = JSON.parse(body);
-                    if (result.error) {
-                        console.log(`   ❌ Error: ${result.error.message}`);
-                        reject(new Error(result.error.message));
-                        return;
-                    }
-
-                    const content = result.choices[0]?.message?.content || '';
-                    console.log(`   ✅ Response received`);
-
-                    // Parse JSON
-                    try {
-                        let jsonStr = content;
-                        if (content.includes('```json')) {
-                            jsonStr = content.split('```json')[1].split('```')[0].trim();
-                        } else if (content.includes('```')) {
-                            jsonStr = content.split('```')[1].split('```')[0].trim();
-                        }
-                        resolve(JSON.parse(jsonStr));
-                    } catch (parseErr) {
-                        resolve({ raw: content });
-                    }
-                } catch (e) {
-                    reject(e);
-                }
-            });
-        });
-
-        req.on('error', reject);
-        req.setTimeout(30000, () => {
-            req.destroy();
-            reject(new Error('Request timeout'));
-        });
-
-        req.write(requestBody);
-        req.end();
-    });
+    return groq.runAgent(AGENTS[agentType], userMessage, context, '');
 }
 
 // ============================================
 // DATABASE SEARCH - Find matching book
 // ============================================
 
-async function findBookInDatabase(bookTitle, author) {
-    console.log(`\n🔍 Searching database for: "${bookTitle}" by ${author || 'Unknown'}`);
-
-    try {
-        // Clean up the title for search
-        const cleanTitle = bookTitle.toLowerCase().trim();
-
-        // Try multiple search strategies
-
-        // 1. Exact match
-        let [rows] = await pool.query(
-            'SELECT * FROM books WHERE LOWER(title) = ?',
-            [cleanTitle]
-        );
-
-        if (rows.length > 0) {
-            console.log(`   ✅ Exact match found: "${rows[0].title}"`);
-            return rows[0];
+async function runBookSearchPipeline(buffer, mime) {
+    const started = Date.now();
+    const insights = {};
+    const read = await pageSearch.readPage(buffer).catch(() => ({ text: '', source: 'unavailable' }));
+    insights.ocr = { agent: read.source, wordCount: read.text.split(/\s+/).filter(Boolean).length };
+    let match, source, guess;
+    if (read.text) {
+        for (const [name, find] of [['Azure AI Search', pageSearch.azureMatch], ['PostgreSQL', pageSearch.postgresMatch]]) {
+            try {
+                match = await find(read.text);
+                insights[name] = match ? 'matched' : 'no match';
+                if (match) { source = name; break; }
+            } catch { insights[name] = 'unavailable'; }
         }
-
-        // 2. LIKE match (contains)
-        [rows] = await pool.query(
-            'SELECT * FROM books WHERE LOWER(title) LIKE ?',
-            [`%${cleanTitle}%`]
-        );
-
-        if (rows.length > 0) {
-            console.log(`   ✅ Partial match found: "${rows[0].title}"`);
-            return rows[0];
-        }
-
-        // 3. Search with individual words (for titles like "Rich Dad Poor Dad")
-        const words = cleanTitle.split(/\s+/).filter(w => w.length > 2);
-        if (words.length >= 2) {
-            const likeConditions = words.map(() => 'LOWER(title) LIKE ?').join(' AND ');
-            const likeParams = words.map(w => `%${w}%`);
-
-            [rows] = await pool.query(
-                `SELECT * FROM books WHERE ${likeConditions}`,
-                likeParams
-            );
-
-            if (rows.length > 0) {
-                console.log(`   ✅ Word match found: "${rows[0].title}"`);
-                return rows[0];
-            }
-        }
-
-        // 4. Try author match if title didn't work
-        if (author) {
-            const cleanAuthor = author.toLowerCase().trim();
-            [rows] = await pool.query(
-                'SELECT * FROM books WHERE LOWER(author) LIKE ?',
-                [`%${cleanAuthor}%`]
-            );
-
-            if (rows.length > 0) {
-                // Check if any title is somewhat similar
-                for (const book of rows) {
-                    const bookTitleWords = book.title.toLowerCase().split(/\s+/);
-                    const searchWords = cleanTitle.split(/\s+/);
-                    const matchCount = searchWords.filter(w => bookTitleWords.some(bw => bw.includes(w) || w.includes(bw))).length;
-
-                    if (matchCount >= 1) {
-                        console.log(`   ✅ Author+partial title match: "${book.title}"`);
-                        return book;
-                    }
-                }
-            }
-        }
-
-        console.log(`   ❌ No match found in database`);
-        return null;
-
-    } catch (error) {
-        console.error('   ❌ Database search error:', error.message);
-        return null;
     }
-}
-
-// ============================================
-// MAIN SEARCH PIPELINE
-// ============================================
-
-async function runBookSearchPipeline(imageBuffer) {
-    console.log('\n' + '═'.repeat(60));
-    console.log('🔍 BOOK SEARCH PIPELINE STARTED');
-    console.log('═'.repeat(60));
-
-    const startTime = Date.now();
-    const agentOutputs = {};
-
-    try {
-        // ========== AGENT 1: OCR ==========
-        console.log('\n🖼️ AGENT 1: OCR - Extracting text from image...');
-
-        const poller = await documentClient.beginAnalyzeDocument(
-            'prebuilt-read',
-            imageBuffer
-        );
-        const ocrResult = await poller.pollUntilDone();
-
-        let extractedText = '';
-        for (const page of ocrResult.pages || []) {
-            for (const line of page.lines || []) {
-                extractedText += line.content + '\n';
-            }
+    if (!match) {
+        source = read.text ? 'Groq text' : 'Groq vision';
+        try {
+            guess = read.text
+                ? await callGroqAgent('BOOK_IDENTIFIER', read.text.slice(0, 4000))
+                : await pageSearch.vision(buffer, mime, AGENTS.BOOK_IDENTIFIER.systemPrompt);
+        } catch {
+            return { success: false, found: false, agentInsights: insights,
+                message: 'No verified page match. The AI fallback is unavailable. Try a clearer page or search by title.' };
         }
-
-        if (!extractedText.trim()) {
-            throw new Error('No text could be extracted from the image');
+        if (typeof guess.book_title === 'string' && guess.book_title.trim()) {
+            const [rows] = await pool.query(
+                'SELECT id,title,author,price,stock,image_url,google_books_id,description FROM books WHERE lower(title)=lower(?) LIMIT 2',
+                [guess.book_title.trim()]);
+            const book = rows.length === 1 ? rows[0] : rows.find(b => b.author.toLowerCase() === guess.author?.toLowerCase());
+            if (book) match = { book };
         }
-
-        console.log(`   ✅ Extracted ${extractedText.split(/\s+/).length} words`);
-        agentOutputs.ocr = {
-            agent: AGENTS.OCR.name,
-            extractedText: extractedText.trim().substring(0, 500) + '...',
-            wordCount: extractedText.split(/\s+/).length
-        };
-
-        // ========== AGENT 2: BOOK IDENTIFICATION ==========
-        console.log('\n📚 AGENT 2: Identifying book from text...');
-
-        const identificationResult = await callGroqAgent(
-            'BOOK_IDENTIFIER',
-            `Identify which book this text excerpt is from:\n\n"${extractedText.substring(0, 2000)}"`
-        );
-
-        console.log(`   📖 Identified: "${identificationResult.book_title}" by ${identificationResult.author}`);
-        console.log(`   📊 Confidence: ${identificationResult.confidence}%`);
-
-        agentOutputs.identification = {
-            agent: AGENTS.BOOK_IDENTIFIER.name,
-            ...identificationResult
-        };
-
-        // ========== AGENT 3: DATABASE SEARCH ==========
-        console.log('\n🗄️ AGENT 3: Searching database for book...');
-
-        const dbBook = await findBookInDatabase(
-            identificationResult.book_title,
-            identificationResult.author
-        );
-
-        const isAvailable = dbBook !== null;
-
-        agentOutputs.database = {
-            agent: '🗄️ Database Agent',
-            searchedTitle: identificationResult.book_title,
-            found: isAvailable,
-            matchedBook: isAvailable ? {
-                id: dbBook.id,
-                title: dbBook.title,
-                author: dbBook.author,
-                price: dbBook.price,
-                image_url: dbBook.image_url
-            } : null
-        };
-
-        // ========== AGENT 4: RESPONSE GENERATION ==========
-        console.log('\n🤖 AGENT 4: Generating response...');
-
-        const responseContext = `
-Book Identified: "${identificationResult.book_title}" by ${identificationResult.author}
-Confidence: ${identificationResult.confidence}%
-Available in our store: ${isAvailable ? 'YES' : 'NO'}
-${isAvailable ? `Store Title: "${dbBook.title}" - Price: ₹${dbBook.price}` : ''}
-`;
-
-        const responseResult = await callGroqAgent(
-            'RESPONSE',
-            'Generate a friendly response for the user',
-            responseContext
-        );
-
-        agentOutputs.response = {
-            agent: AGENTS.RESPONSE.name,
-            ...responseResult
-        };
-
-        // ========== FINAL OUTPUT ==========
-        const endTime = Date.now();
-
-        console.log('\n' + '═'.repeat(60));
-        console.log('✅ BOOK SEARCH PIPELINE COMPLETE');
-        console.log(`   ⏱️ Total time: ${endTime - startTime}ms`);
-        console.log(`   📚 Book: ${identificationResult.book_title}`);
-        console.log(`   ✅ Available: ${isAvailable ? 'YES' : 'NO'}`);
-        console.log('═'.repeat(60) + '\n');
-
-        // Return different response based on availability
-        if (isAvailable) {
-            return {
-                success: true,
-                found: true,
-                result: {
-                    identifiedTitle: identificationResult.book_title,
-                    identifiedAuthor: identificationResult.author,
-                    confidence: identificationResult.confidence,
-                    reasoning: identificationResult.reasoning,
-                    message: responseResult.message,
-                    book: {
-                        id: dbBook.id,
-                        title: dbBook.title,
-                        author: dbBook.author,
-                        price: dbBook.price,
-                        rental_price: dbBook.rental_price,
-                        image_url: dbBook.image_url,
-                        google_books_id: dbBook.google_books_id,
-                        description: dbBook.description
-                    }
-                },
-                agentInsights: agentOutputs,
-                processingTimeMs: endTime - startTime
-            };
-        } else {
-            return {
-                success: true,
-                found: false,
-                result: {
-                    identifiedTitle: identificationResult.book_title,
-                    identifiedAuthor: identificationResult.author,
-                    confidence: identificationResult.confidence,
-                    reasoning: identificationResult.reasoning,
-                    message: responseResult.message || `We identified this as "${identificationResult.book_title}" but it's not currently available in our store.`
-                },
-                agentInsights: agentOutputs,
-                processingTimeMs: endTime - startTime
-            };
-        }
-
-    } catch (error) {
-        console.error('❌ Pipeline Error:', error);
-        return {
-            success: false,
-            error: error.message,
-            agentInsights: agentOutputs
-        };
     }
+    const book = match?.book;
+    const title = book?.title || guess?.book_title;
+    const message = guess ? (title ? 'AI suggestion: ' + title : 'No confident identification.') : 'Matched an indexed page or catalog title.';
+    return {
+        success: true, found: !!book, agentInsights: insights, processingTimeMs: Date.now() - started,
+        result: {
+            source, page: match?.page, identifiedTitle: title, identifiedAuthor: book?.author || guess?.author,
+            confidence: guess?.confidence, reasoning: guess?.reasoning, book, message
+        }
+    };
 }
 
 // ============================================
@@ -427,9 +129,9 @@ router.post('/image', upload.single('image'), async (req, res) => {
             });
         }
 
-        console.log(`📸 Received image: ${req.file.originalname} (${req.file.size} bytes)`);
+        trace(`📸 Received image: ${req.file.originalname} (${req.file.size} bytes)`);
 
-        const result = await runBookSearchPipeline(req.file.buffer);
+        const result = await runBookSearchPipeline(req.file.buffer, req.file.mimetype);
         res.json(result);
 
     } catch (error) {

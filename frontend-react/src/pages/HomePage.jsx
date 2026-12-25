@@ -1,3 +1,4 @@
+import useRatings from '../hooks/useRatings';
 import React, { useState, useEffect, useCallback } from 'react';
 import { BookOpen, Star, Clock, Gift, Heart, RefreshCw } from 'lucide-react';
 import toast from 'react-hot-toast';
@@ -37,7 +38,7 @@ function LibraryCard({ item, onOpen }) {
         >
             <div className="w-14 h-20 rounded bg-brand-soft flex-shrink-0 overflow-hidden">
                 {imageUrl ? (
-                    <img src={imageUrl} alt={title} className="w-full h-full object-cover" />
+                    <img loading="lazy" decoding="async" src={imageUrl} alt={title} className="w-full h-full object-cover" />
                 ) : (
                     <div className="w-full h-full flex items-center justify-center"><BookOpen className="w-6 h-6 text-brand-gold/30" /></div>
                 )}
@@ -68,7 +69,11 @@ function LibraryCard({ item, onOpen }) {
 }
 
 export default function HomePage() {
-    const { token, user, openReader, setActiveBook, setWishlist: setStoreWishlist, wishlistBooks } = useStore();
+    const token = useStore(s => s.token);
+    const user = useStore(s => s.user);
+    const openReader = useStore(s => s.openReader);
+    const setStoreWishlist = useStore(s => s.setWishlist);
+    const wishlistBooks = useStore(s => s.wishlistBooks);
     const [library, setLibrary] = useState({ owned: [], rented: [] });
     const [gifts, setGifts] = useState([]);
     const [progress, setProgress] = useState([]);
@@ -96,7 +101,7 @@ export default function HomePage() {
                 const claimed = (Array.isArray(giftRes.value) ? giftRes.value : []).filter(g => g.recipient_user_id);
                 setGifts(claimed);
             }
-            if (wish.status === 'fulfilled') {
+            if (getToken() === t && wish.status === 'fulfilled') {
                 const wishData = Array.isArray(wish.value) ? wish.value : [];
                 setStoreWishlist(wishData);   // keep Zustand store in sync so BookCard/BookModal show correct heart state
             }
@@ -112,11 +117,19 @@ export default function HomePage() {
         openReader(id);
     }
 
+    const ratings = useRatings(wishlistBooks);
+
     // Merge progress into library items
     const progressMap = Object.fromEntries(progress.map(p => [p.book_id, p]));
     const giftedOwned = gifts.map(g => ({ book: { id: g.book_id, title: g.title, author: g.author, image_url: g.image_url }, book_id: g.book_id, gifted: true }));
+    const seen = new Set();
     const ownedWithProgress = [...(library.owned || []), ...giftedOwned]
-        .filter((b, i, arr) => arr.findIndex(x => (x.book?.id || x.book_id) === (b.book?.id || b.book_id)) === i)
+        .filter(b => {
+            const id = b.book?.id ?? b.book_id ?? b.id;
+            if (seen.has(id)) return false;
+            seen.add(id);
+            return true;
+        })
         .map(b => ({ ...b, progress: progressMap[b.book_id || b.book?.id] || null }));
     const rentedWithProgress = (library.rented || []).map(b => ({ ...b, progress: progressMap[b.book_id || b.id] || null }));
 
@@ -171,7 +184,7 @@ export default function HomePage() {
                     <Section title={`Wishlist (${wishlistBooks.length})`} icon={Heart} empty={wishlistBooks.length === 0} emptyMsg="Your wishlist is empty. Heart books from the catalog!">
                         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
                             {wishlistBooks.map((b, i) => (
-                                <BookCard key={b.id || b.book_id || i} book={{ id: b.book_id || b.id, title: b.title, author: b.author, price: b.price, image_url: b.image_url || b.cover, stock: b.stock ?? 1 }} />
+                                <BookCard rating={ratings[b.book_id ?? b.id]?.avgRating} key={b.id || b.book_id || i} book={{ id: b.book_id || b.id, title: b.title, author: b.author, price: b.price, image_url: b.image_url || b.cover, stock: b.stock ?? 1 }} />
                             ))}
                         </div>
                     </Section>

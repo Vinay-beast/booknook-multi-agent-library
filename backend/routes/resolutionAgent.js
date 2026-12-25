@@ -1,3 +1,4 @@
+const trace = require('../services/log');
 // backend/routes/resolutionAgent.js
 // MULTI-AGENT RESOLUTION & SUPPORT SYSTEM
 // Features: 4 Specialized Agents (Intent Classifier, Data Retrieval, Resolution Engine, Response Composer)
@@ -6,15 +7,12 @@
 const router = require('express').Router();
 const pool = require('../config/database');
 const auth = require('../middleware/auth');
-const https = require('https');
+const groq = require('../services/groqClient');
 const crypto = require('crypto');
 
 // ============================================
 // GROQ API CONFIGURATION
 // ============================================
-const GROQ_API_KEY = process.env.GROQ_API_KEY;
-const GROQ_API_URL = 'api.groq.com';
-const groqConfig = require('../config/groq');
 
 // ============================================
 // AGENT DEFINITIONS — 4 specialized agents
@@ -110,85 +108,7 @@ RESPOND ONLY WITH VALID JSON:
 // GROQ API CALL FUNCTION
 // ============================================
 async function callGroqAgent(agentType, userMessage, context = '') {
-    const agent = AGENTS[agentType];
-
-    console.log(`\n${'─'.repeat(50)}`);
-    console.log(`${agent.name} starting...`);
-    console.log(`   Role: ${agent.role}`);
-
-    return new Promise((resolve, reject) => {
-        const requestBody = JSON.stringify({
-            ...groqConfig,
-            messages: [
-                { role: 'system', content: agent.systemPrompt },
-                { role: 'user', content: context ? `${context}\n\nUser Query: ${userMessage}` : userMessage }
-            ],
-            temperature: 0.3,
-            max_tokens: 1024
-        });
-
-        const options = {
-            hostname: GROQ_API_URL,
-            path: '/openai/v1/chat/completions',
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${GROQ_API_KEY}`,
-                'Content-Length': Buffer.byteLength(requestBody)
-            }
-        };
-
-        const req = https.request(options, (res) => {
-            let body = '';
-            res.on('data', chunk => body += chunk);
-            res.on('end', () => {
-                try {
-                    const result = JSON.parse(body);
-                    if (result.error) {
-                        console.log(`   ❌ Error: ${result.error.message}`);
-                        reject(new Error(result.error.message));
-                        return;
-                    }
-
-                    const content = result.choices[0]?.message?.content || '';
-                    console.log(`   ✅ Response received`);
-
-                    // Parse JSON from response
-                    try {
-                        let jsonStr = content;
-                        if (content.includes('```json')) {
-                            jsonStr = content.split('```json')[1].split('```')[0].trim();
-                        } else if (content.includes('```')) {
-                            jsonStr = content.split('```')[1].split('```')[0].trim();
-                        }
-                        const parsed = JSON.parse(jsonStr);
-                        console.log(`   📤 Parsed output:`, JSON.stringify(parsed).substring(0, 100) + '...');
-                        resolve(parsed);
-                    } catch (parseErr) {
-                        console.log(`   ⚠️ Could not parse JSON, returning raw`);
-                        resolve({ raw: content });
-                    }
-                } catch (e) {
-                    console.log(`   ❌ Parse error:`, e.message);
-                    reject(e);
-                }
-            });
-        });
-
-        req.on('error', (e) => {
-            console.log(`   ❌ Request error:`, e.message);
-            reject(e);
-        });
-
-        req.setTimeout(30000, () => {
-            console.log(`   ⚠️ Timeout`);
-            req.destroy();
-            reject(new Error('Request timeout'));
-        });
-
-        req.write(requestBody);
-        req.end();
-    });
+    return groq.runAgent(AGENTS[agentType], userMessage, context);
 }
 
 // ============================================
@@ -260,10 +180,10 @@ router.post('/process', auth, async (req, res) => {
             return res.status(400).json({ success: false, message: 'Query is required' });
         }
 
-        console.log('\n' + '═'.repeat(60));
-        console.log('🛡️ RESOLUTION AGENT PIPELINE START');
-        console.log('═'.repeat(60));
-        console.log(`User: ${req.user.id} | Query: "${query}"`);
+        trace('\n' + '═'.repeat(60));
+        trace('🛡️ RESOLUTION AGENT PIPELINE START');
+        trace('═'.repeat(60));
+        trace(`User: ${req.user.id} | Query: "${query}"`);
 
         const agentInsights = {};
 
@@ -276,7 +196,7 @@ router.post('/process', auth, async (req, res) => {
             keywords: intentResult.keywords || [],
             reasoning: intentResult.reasoning || ''
         };
-        console.log(`\n📋 Intent: ${intentResult.category} (urgency: ${intentResult.urgency})`);
+        trace(`\n📋 Intent: ${intentResult.category} (urgency: ${intentResult.urgency})`);
 
         // ── Agent 2: Data Retrieval ──
         const dataContext = `Intent: ${intentResult.category}, Urgency: ${intentResult.urgency}, Keywords: ${(intentResult.keywords || []).join(', ')}`;
@@ -309,7 +229,7 @@ Urgency: ${intentResult.urgency}
 User Query: "${query}"
 
 Order Data:
-${JSON.stringify(orderData, null, 2)}
+${JSON.stringify(orderData)}
         `.trim();
 
         const resolutionResult = await callGroqAgent('RESOLUTION', query, resolutionContext);
@@ -319,7 +239,7 @@ ${JSON.stringify(orderData, null, 2)}
             confidence: resolutionResult.confidence || 'low',
             details: resolutionResult.resolution_details || ''
         };
-        console.log(`\n⚡ Resolution: ${resolutionResult.action} (confidence: ${resolutionResult.confidence})`);
+        trace(`\n⚡ Resolution: ${resolutionResult.action} (confidence: ${resolutionResult.confidence})`);
 
         // ── Deterministic override — never trust the LLM when we have clear evidence ──
         // If it's a payment issue AND we found a failed order with a payment ID → always auto_resolve
@@ -332,7 +252,7 @@ ${JSON.stringify(orderData, null, 2)}
                 agentInsights.resolution.action = 'auto_resolve';
                 agentInsights.resolution.confidence = 'high';
                 agentInsights.resolution.details = resolutionResult.resolution_details;
-                console.log(`   🔒 Deterministic override → auto_resolve (payment ID found)`);
+                trace(`   🔒 Deterministic override → auto_resolve (payment ID found)`);
             }
         }
 
@@ -347,9 +267,9 @@ Urgency: ${intentResult.urgency}
 
         const composerResult = await callGroqAgent('COMPOSER', query, composerContext);
 
-        console.log('\n' + '═'.repeat(60));
-        console.log('🛡️ RESOLUTION AGENT PIPELINE COMPLETE');
-        console.log('═'.repeat(60));
+        trace('\n' + '═'.repeat(60));
+        trace('🛡️ RESOLUTION AGENT PIPELINE COMPLETE');
+        trace('═'.repeat(60));
 
         // Build response
         const response = {
@@ -380,12 +300,16 @@ Urgency: ${intentResult.urgency}
         res.json(response);
 
     } catch (error) {
-        console.error('Resolution Agent error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Resolution agent encountered an error. Please try again.',
-            error: error.message
-        });
+        try {
+            const failed = /payment|refund|charged|failed/i.test(req.body.query || '');
+            const rows = failed ? await getFailedPaymentOrders(req.user.id) : await getUserOrders(req.user.id, { limit: 3 });
+            const summary = rows.map(o => 'Order #' + o.id + ': ' + o.status + ', payment ' + o.payment_status).join('\\n');
+            res.json({ success: true, source: 'order records', message: summary || 'No matching orders found.',
+                recentOrders: rows, failedOrders: failed ? rows : [], showActionButton: failed && rows.length > 0,
+                actionType: 'resolve_payment', actionButtonText: 'Resolve payment' });
+        } catch {
+            res.status(503).json({ success: false, message: 'Order information is temporarily unavailable.' });
+        }
     }
 });
 

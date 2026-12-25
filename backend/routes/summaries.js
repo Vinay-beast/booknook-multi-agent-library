@@ -1,11 +1,16 @@
+const trace = require('../services/log');
 const express = require('express');
 const router = express.Router();
 const auth = require('../middleware/auth');
 const pool = require('../config/database');
-const fetch = require('node-fetch');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 
 // Initialize Gemini AI
+const path = require('node:path');
+const standardFontDataUrl = path.join(path.dirname(require.resolve('pdfjs-dist/package.json')), 'standard_fonts') + '/';
+const NodeCache = require('node-cache');
+const summaries = new NodeCache({ stdTTL: 600, checkperiod: 60, useClones: false });
+const inFlight = new Map();
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 
 // Helper function to check book access (same as secureReader)
@@ -36,27 +41,28 @@ async function checkBookAccess(bookId, userId) {
 
 // Extract text from PDF using pdfjs-dist
 async function extractPdfText(pdfBuffer, startPage = 1, endPage = null) {
+    let loadingTask;
     try {
         // Dynamic import of pdfjs-dist (ES module)
         const pdfjsLib = await import('pdfjs-dist/legacy/build/pdf.mjs');
 
-        console.log('📖 Parsing PDF buffer of size:', pdfBuffer.length);
+        trace('📖 Parsing PDF buffer of size:', pdfBuffer.byteLength);
 
         // Convert Buffer to Uint8Array (required by pdfjs-dist)
         const uint8Array = new Uint8Array(pdfBuffer);
 
         // Load the PDF document
-        const loadingTask = pdfjsLib.getDocument({ data: uint8Array });
+        loadingTask = pdfjsLib.getDocument({ data: uint8Array, standardFontDataUrl });
         const pdfDoc = await loadingTask.promise;
 
         const totalPages = pdfDoc.numPages;
-        console.log(`📄 PDF has ${totalPages} pages`);
+        trace(`📄 PDF has ${totalPages} pages`);
 
         // Determine page range
         const start = Math.max(1, startPage || 1);
         const end = Math.min(totalPages, endPage || totalPages);
 
-        console.log(`📝 Extracting text from pages ${start} to ${end}`);
+        trace(`📝 Extracting text from pages ${start} to ${end}`);
 
         let fullText = '';
 
@@ -68,7 +74,7 @@ async function extractPdfText(pdfBuffer, startPage = 1, endPage = null) {
             fullText += `\n--- Page ${pageNum} ---\n${pageText}\n`;
         }
 
-        console.log(`✅ Extracted ${fullText.length} characters from ${end - start + 1} pages`);
+        trace(`✅ Extracted ${fullText.length} characters from ${end - start + 1} pages`);
 
         return {
             text: fullText,
@@ -78,16 +84,14 @@ async function extractPdfText(pdfBuffer, startPage = 1, endPage = null) {
     } catch (error) {
         console.error('PDF parsing error:', error.message);
         throw new Error('Failed to extract text from PDF: ' + error.message);
+    } finally {
+        await loadingTask?.destroy();
     }
 }
 
 // Generate summary using Gemini
 async function generateSummary(text, bookTitle, pageRange) {
-    try {
-        // Use gemini-2.5-flash (available in your account)
-        const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
-
-        const prompt = `You are a helpful book summary assistant. Please provide a comprehensive summary of the following text from the book "${bookTitle}" (${pageRange}).
+    const prompt = `You are a helpful book summary assistant. Please provide a comprehensive summary of the following text from the book "${bookTitle}" (${pageRange}).
 
 Your summary should include:
 1. **Main Plot/Content Summary** (2-3 paragraphs)
@@ -100,12 +104,18 @@ ${text.substring(0, 30000)}
 
 Please provide a well-structured, engaging summary that captures the essence of this content.`;
 
-        const result = await model.generateContent(prompt);
+    try {
+        const model = genAI.getGenerativeModel({ model: process.env.GEMINI_MODEL || 'gemini-2.5-flash' });
+        const result = await model.generateContent(prompt, { timeout: 30000 });
         const response = await result.response;
         return response.text();
     } catch (error) {
-        console.error('Gemini API error:', error);
-        throw new Error('Failed to generate summary: ' + error.message);
+        console.error('Gemini summary failed', error.status || error.name);
+        const result = await require('../services/groqClient').runAgent({
+            systemPrompt: 'Summarize the supplied passage. Return JSON with a single summary string.'
+        }, prompt.slice(0, 14000));
+        if (!result.summary) throw new Error('Summary providers unavailable');
+        return result.summary;
     }
 }
 
@@ -119,7 +129,7 @@ router.post('/generate', auth, async (req, res) => {
             return res.status(400).json({ message: 'Book ID is required' });
         }
 
-        console.log(`📚 Summary request: bookId=${bookId}, pages ${startPage}-${endPage}, userId=${userId}`);
+        trace(`📚 Summary request: bookId=${bookId}, pages ${startPage}-${endPage}, userId=${userId}`);
 
         // Check if user has access to the book
         const access = await checkBookAccess(bookId, userId);
@@ -140,55 +150,59 @@ router.post('/generate', auth, async (req, res) => {
             return res.status(404).json({ message: 'Book content not available' });
         }
 
-        console.log(`📥 Fetching PDF from Azure: ${access.content_url}`);
-
-        // Fetch PDF from Azure
-        const pdfResponse = await fetch(access.content_url);
-        if (!pdfResponse.ok) {
-            return res.status(404).json({ message: 'Failed to fetch book content' });
+        // Every request must pass access and rental checks before sharing work.
+        const key = JSON.stringify([bookId, access.content_url, access.title, startPage, endPage]);
+        const cached = summaries.get(key);
+        if (cached && req.body.refresh !== true) return res.json(cached);
+        if (!inFlight.has(key)) {
+            const task = buildSummary(access, bookId, startPage, endPage)
+                .then(result => {
+                    if (cached || summaries.getStats().keys < 100) summaries.set(key, result);
+                    return result;
+                })
+                .finally(() => inFlight.delete(key));
+            inFlight.set(key, task);
         }
-
-        const pdfBuffer = await pdfResponse.buffer();
-        console.log(`📄 PDF downloaded, size: ${pdfBuffer.length} bytes`);
-
-        // Extract text from PDF
-        const extracted = await extractPdfText(pdfBuffer, startPage, endPage);
-        console.log(`📝 Extracted ${extracted.text.length} characters from ${extracted.totalPages} pages`);
-
-        if (!extracted.text || extracted.text.trim().length < 100) {
-            return res.status(400).json({
-                message: 'Could not extract enough text from PDF. The book may be scanned images.'
-            });
-        }
-
-        // Generate summary using Gemini
-        const pageRange = endPage
-            ? `Pages ${startPage || 1} to ${endPage}`
-            : `Full book (${extracted.totalPages} pages)`;
-
-        console.log(`🤖 Generating summary for: ${access.title}, ${pageRange}`);
-
-        const summary = await generateSummary(extracted.text, access.title, pageRange);
-
-        console.log(`✅ Summary generated successfully`);
-
-        res.json({
-            success: true,
-            bookId,
-            bookTitle: access.title,
-            pageRange,
-            totalPages: extracted.totalPages,
-            summary
-        });
-
+        res.json(await inFlight.get(key));
     } catch (error) {
-        console.error('Summary generation error:', error);
-        res.status(500).json({
-            message: 'Failed to generate summary',
-            error: error.message
-        });
+        if ([400, 404].includes(error.status)) return res.status(error.status).json({ message: error.message });
+        console.error('Summary generation failed', error.name);
+        res.status(500).json({ message: 'Failed to generate summary' });
     }
 });
+
+async function buildSummary(access, bookId, startPage, endPage) {
+    // Fetch PDF from Azure
+    const pdfResponse = await fetch(access.content_url, { signal: AbortSignal.timeout(30000) });
+    if (!pdfResponse.ok) {
+        throw Object.assign(new Error('Failed to fetch book content'), { status: 404 });
+    }
+
+    const pdfBuffer = await pdfResponse.arrayBuffer();
+
+    // Extract text from PDF
+    const extracted = await extractPdfText(pdfBuffer, startPage, endPage);
+
+    if (!extracted.text || extracted.text.trim().length < 100) {
+        throw Object.assign(new Error('Could not extract enough text from PDF. The book may be scanned images.'), { status: 400 });
+    }
+
+    // Generate summary using Gemini
+    const pageRange = endPage
+        ? `Pages ${startPage || 1} to ${endPage}`
+        : `Full book (${extracted.totalPages} pages)`;
+
+    const summary = await generateSummary(extracted.text, access.title, pageRange);
+
+    return {
+        success: true,
+        bookId,
+        bookTitle: access.title,
+        pageRange,
+        totalPages: extracted.totalPages,
+        summary
+    };
+}
 
 // GET /api/summaries/book-info/:bookId - Get book info for summary UI
 router.get('/book-info/:bookId', auth, async (req, res) => {

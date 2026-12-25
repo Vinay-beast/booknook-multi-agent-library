@@ -4,8 +4,7 @@ import toast from 'react-hot-toast';
 import useStore from '../store/useStore';
 import {
     getBookById, getBookReviews, getMyReview, canReviewBook,
-    submitReview, deleteReview, addToWishlist, removeFromWishlist,
-    getBookReadingAccess
+    submitReview, deleteReview, addToWishlist, removeFromWishlist
 } from '../lib/api';
 import { money, formatDate, truncate } from '../lib/utils';
 
@@ -30,7 +29,15 @@ function StarInput({ value, onChange }) {
 }
 
 export default function BookModal() {
-    const { activeBookId, closeActiveBook, token, user, wishlistIds, addWishlistId, removeWishlistId, addToCart, openReader } = useStore();
+    const activeBookId = useStore(s => s.activeBookId);
+    const closeActiveBook = useStore(s => s.closeActiveBook);
+    const token = useStore(s => s.token);
+    const user = useStore(s => s.user);
+    const wishlistIds = useStore(s => s.wishlistIds);
+    const addWishlistId = useStore(s => s.addWishlistId);
+    const removeWishlistId = useStore(s => s.removeWishlistId);
+    const addToCart = useStore(s => s.addToCart);
+    const openReader = useStore(s => s.openReader);
     const [book, setBook] = useState(null);
     const [reviews, setReviews] = useState([]);
     const [myReview, setMyReview] = useState(null);
@@ -43,23 +50,21 @@ export default function BookModal() {
     const [showGift, setShowGift] = useState(false);
     const [rentDays, setRentDays] = useState(30);
 
-    const isWishlisted = wishlistIds.has(activeBookId);
+    const isWishlisted = wishlistIds.has(String(activeBookId));
 
     const load = useCallback(async () => {
         if (!activeBookId) return;
         setLoading(true);
         try {
-            const [b, revs] = await Promise.all([
+            const [b, revs, mr, cr] = await Promise.all([
                 getBookById(activeBookId),
                 getBookReviews(activeBookId).catch(() => []),
+                token ? getMyReview(token, activeBookId).catch(() => null) : null,
+                token ? canReviewBook(token, activeBookId).catch(() => false) : false,
             ]);
             setBook(b);
             setReviews(revs || []);
             if (token) {
-                const [mr, cr] = await Promise.all([
-                    getMyReview(token, activeBookId).catch(() => null),
-                    canReviewBook(token, activeBookId).catch(() => false),
-                ]);
                 setMyReview(mr?.review || mr || null);
                 setCanReview(cr?.canReview ?? cr?.can_review ?? false);
             }
@@ -91,13 +96,11 @@ export default function BookModal() {
         closeActiveBook();
     }
 
-    async function handleRead() {
+    function handleRead() {
         if (!token) { toast.error('Sign in first'); return; }
-        try {
-            const data = await getBookReadingAccess(token, activeBookId);
-            if (data?.readingUrl) { openReader(activeBookId); closeActiveBook(); }
-            else toast.error(data?.message || 'No reading access');
-        } catch (e) { toast.error(e.message || 'Cannot open reader'); }
+        // The reader requests access once and displays any denial.
+        openReader(activeBookId);
+        closeActiveBook();
     }
 
     async function submitReviewHandler() {

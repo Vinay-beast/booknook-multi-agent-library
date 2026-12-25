@@ -8,7 +8,14 @@ import { getMyGifts, claimSpecificGift, markAllGiftsRead } from '../lib/api';
 export default function Navbar() {
     const location = useLocation();
     const navigate = useNavigate();
-    const { user, token, cart, cartOpen, toggleCart, logout, giftCount, setGiftCount } = useStore();
+    const user = useStore(s => s.user);
+    const token = useStore(s => s.token);
+    const cart = useStore(s => s.cart);
+    const cartOpen = useStore(s => s.cartOpen);
+    const toggleCart = useStore(s => s.toggleCart);
+    const logout = useStore(s => s.logout);
+    const giftCount = useStore(s => s.giftCount);
+    const setGiftCount = useStore(s => s.setGiftCount);
     const [menuOpen, setMenuOpen] = useState(false);
     const [giftOpen, setGiftOpen] = useState(false);
     const [gifts, setGifts] = useState([]);
@@ -136,7 +143,7 @@ export default function Navbar() {
                                             <div className="flex gap-3">
                                                 {/* Book cover */}
                                                 {g.image_url ? (
-                                                    <img src={g.image_url} alt={g.title} className="w-10 h-14 object-cover rounded shrink-0 ring-1 ring-white/10" />
+                                                    <img loading="lazy" decoding="async" src={g.image_url} alt={g.title} className="w-10 h-14 object-cover rounded shrink-0 ring-1 ring-white/10" />
                                                 ) : (
                                                     <div className="w-10 h-14 bg-black/[0.06] rounded shrink-0 flex items-center justify-center"><BookOpen className="w-4 h-4 text-brand-gold/50" /></div>
                                                 )}
@@ -183,7 +190,7 @@ export default function Navbar() {
                             className="flex items-center gap-2 pl-2 pr-1 py-1 rounded-lg hover:bg-[rgba(160,120,48,0.08)] transition"
                         >
                             {user?.profile_pic ? (
-                                <img src={user.profile_pic} alt="" className="w-7 h-7 rounded-full object-cover ring-1 ring-brand-gold/30" />
+                                <img loading="lazy" decoding="async" src={user.profile_pic} alt="" className="w-7 h-7 rounded-full object-cover ring-1 ring-brand-gold/30" />
                             ) : (
                                 <div className="w-7 h-7 rounded-full bg-brand-gold/20 flex items-center justify-center">
                                     <User className="w-4 h-4 text-brand-gold" />

@@ -1,3 +1,4 @@
+import { loadPayments, openPayment } from '../lib/sdk';
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Plus, Trash2, CreditCard, Truck, CheckCircle } from 'lucide-react';
@@ -20,7 +21,10 @@ function rentFactor(days) {
 
 export default function CheckoutPage() {
     const navigate = useNavigate();
-    const { token, user, cart, clearCart } = useStore();
+    const token = useStore(s => s.token);
+    const user = useStore(s => s.user);
+    const cart = useStore(s => s.cart);
+    const clearCart = useStore(s => s.clearCart);
     const [step, setStep] = useState(0);
     const [addresses, setAddresses] = useState([]);
     const [selectedAddr, setSelectedAddr] = useState(null);
@@ -120,6 +124,7 @@ export default function CheckoutPage() {
                 toast.success('Order placed! 🎉');
             } else {
                 // Razorpay flow
+                await loadPayments();
                 if (!window.Razorpay) { toast.error('Razorpay not loaded'); setLoading(false); return; }
                 // Step 1: create order in DB
                 const res = await placeOrder(token, orderPayload);
@@ -148,8 +153,7 @@ export default function CheckoutPage() {
                     prefill: { name: user?.name, email: user?.email },
                     theme: { color: '#d4af37' },
                 };
-                const rzp = new window.Razorpay(options);
-                rzp.open();
+                await openPayment(options);
                 setLoading(false);
                 return;
             }

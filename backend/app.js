@@ -7,15 +7,25 @@ const compression = require('compression');
 
 const pool = require('./config/database');
 
-const admin = require('firebase-admin');
+const { initializeApp, cert } = require('firebase-admin/app');
 
 const serviceAccount = JSON.parse(process.env.GOOGLE_CREDENTIALS);
 
-admin.initializeApp({
-    credential: admin.credential.cert(serviceAccount)
+initializeApp({
+    credential: cert(serviceAccount)
 });
 
 const app = express();
+const revision = process.env.RENDER_GIT_COMMIT;
+let buildCheck;
+if (revision) {
+    try {
+        const report = require('./.render-check.json');
+        if (report.commit === revision) buildCheck = report;
+    } catch {
+        console.warn('No provider check for this build');
+    }
+}
 
 app.use(compression());
 app.use(helmet({
@@ -25,15 +35,36 @@ app.use(helmet({
 app.use(cors(require('./config/cors')));
 
 app.use(express.json({ limit: '10mb' }));
-app.use(morgan('dev'));
+// Log paths without query parameters (reader URLs can contain credentials).
+morgan.token('pathname', req => req.path);
+app.use(morgan(':method :pathname :status :response-time ms', {
+    skip: (_, res) => process.env.NODE_ENV === 'production' && res.statusCode < 400
+}));
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+
+app.get('/', (_, res) => res.json({ service: 'BookNook', status: 'ok' }));
+app.get('/live', (_, res) => res.sendStatus(200));
+app.use(['/api/orders', '/api/admin/orders', '/api/library', '/api/resolution-agent'], require('./jobs/orderMaintenance'));
+app.use((req, res, next) => {
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+        res.once('finish', () => {
+            if (res.statusCode < 400 && /^\/api\/(admin|google-books|book-content|orders|payments)\b/.test(req.path)) {
+                require('./routes/books').clearCache();
+            }
+        });
+    }
+    next();
+});
 
 app.get('/api/health', async (req, res) => {
   try {
-    const [r] = await pool.query('SELECT 1 AS ok');
-    res.json({ status: 'ok', db: !!(r && r.length), timestamp: new Date().toISOString() });
+    const [r] = await pool.query('SELECT EXISTS (SELECT 1 FROM books LIMIT 1) AS has_books');
+    res.set('Cache-Control', 'no-store').json({
+        status: 'ok', db: !!r.length, timestamp: new Date().toISOString(),
+        revision, buildCheck: buildCheck && { checkedAt: buildCheck.checkedAt, services: buildCheck.services }
+    });
   } catch (e) {
-    res.status(500).json({ status: 'down', message: e.message });
+    res.status(500).json({ status: 'down', revision });
   }
 });
 

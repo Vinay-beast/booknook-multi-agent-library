@@ -1,3 +1,4 @@
+import { loadGoogle } from '../lib/google';
 import React, { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { Eye, EyeOff, BookOpen, Library, Star, Bookmark } from 'lucide-react';
@@ -32,9 +33,9 @@ export default function LoginPage() {
     }
 
     async function handleGoogle() {
-        if (!window.firebase) { toast.error('Firebase not loaded'); return; }
         setLoading(true);
         try {
+            await loadGoogle();
             const provider = new window.firebase.auth.GoogleAuthProvider();
             const result = await window.firebase.auth().signInWithPopup(provider);
             const idToken = await result.user.getIdToken();
@@ -166,7 +167,7 @@ export default function LoginPage() {
                     </div>
 
                     <button
-                        onClick={handleGoogle}
+                        onFocus={() => loadGoogle().catch(() => {})} onPointerEnter={() => loadGoogle().catch(() => {})} onClick={handleGoogle}
                         disabled={loading}
                         className="w-full flex items-center justify-center gap-3 rounded-lg py-2.5 font-medium transition"
                         style={{ background: '#fff', border: '1px solid rgba(0,0,0,0.12)', color: '#2a1f14' }}

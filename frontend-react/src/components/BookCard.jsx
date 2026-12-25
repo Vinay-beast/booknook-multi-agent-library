@@ -1,29 +1,19 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { Heart, ShoppingCart, BookOpen, Star, Zap, Clock, Gift } from 'lucide-react';
 import useStore from '../store/useStore';
-import { addToWishlist, removeFromWishlist, getBulkRatings } from '../lib/api';
+import { addToWishlist, removeFromWishlist } from '../lib/api';
 import { money, truncate } from '../lib/utils';
 import toast from 'react-hot-toast';
 
-// Shared ratings cache (module-level)
-const ratingsCache = {};
-
-export default function BookCard({ book, onOpenModal, catalogMode = false }) {
-    const { token, wishlistIds, addWishlistId, removeWishlistId, addToCart, toggleCart, setActiveBook } = useStore();
-    const isWishlisted = wishlistIds.has(String(book?.id));
-    const [rating, setRating] = useState(ratingsCache[book?.id] ?? null);
+function BookCard({ book, onOpenModal, catalogMode = false, rating = null }) {
+    const token = useStore(s => s.token);
+    const addWishlistId = useStore(s => s.addWishlistId);
+    const removeWishlistId = useStore(s => s.removeWishlistId);
+    const addToCart = useStore(s => s.addToCart);
+    const toggleCart = useStore(s => s.toggleCart);
+    const setActiveBook = useStore(s => s.setActiveBook);
+    const isWishlisted = useStore(s => s.wishlistIds.has(String(book?.id)));
     const [wishLoading, setWishLoading] = useState(false);
-
-    useEffect(() => {
-        if (!book?.id || ratingsCache[book.id] !== undefined) return;
-        getBulkRatings([book.id])
-            .then(res => {
-                const val = res?.[book.id]?.avgRating ?? res?.[book.id]?.avg ?? null;
-                ratingsCache[book.id] = val;
-                setRating(val);
-            })
-            .catch(() => { ratingsCache[book.id] = null; });
-    }, [book?.id]);
 
     async function toggleWishlist(e) {
         e.stopPropagation();
@@ -79,7 +69,7 @@ export default function BookCard({ book, onOpenModal, catalogMode = false }) {
                         src={book.image_url}
                         alt={book.title}
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                        loading="lazy"
+                        loading="lazy" decoding="async"
                     />
                 ) : (
                     <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-brand-soft to-brand-dark">
@@ -169,3 +159,5 @@ export default function BookCard({ book, onOpenModal, catalogMode = false }) {
         </div>
     );
 }
+
+export default React.memo(BookCard);

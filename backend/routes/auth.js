@@ -3,7 +3,7 @@ const router = require('express').Router();
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const pool = require('../config/database');
-const admin = require('firebase-admin');
+const { getAuth } = require('firebase-admin/auth');
 
 /**
  * Register a new user
@@ -89,10 +89,10 @@ router.post('/google-login', async (req, res) => {
 
     try {
         // 1. Verify the Firebase token
-        const decodedToken = await admin.auth().verifyIdToken(token);
+        const decodedToken = await getAuth().verifyIdToken(token);
         const { name, email, picture } = decodedToken;
 
-        // 2. Check if user exists in your MySQL database
+        // 2. Check if user exists in PostgreSQL
         const [existingUsers] = await pool.query('SELECT * FROM users WHERE email = ?', [email]);
 
         let user;

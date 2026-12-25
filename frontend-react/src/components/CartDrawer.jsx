@@ -5,7 +5,12 @@ import useStore from '../store/useStore';
 import { money } from '../lib/utils';
 
 export default function CartDrawer() {
-    const { cart, cartOpen, setCartOpen, updateQty, removeFromCart, clearCart } = useStore();
+    const cart = useStore(s => s.cart);
+    const cartOpen = useStore(s => s.cartOpen);
+    const setCartOpen = useStore(s => s.setCartOpen);
+    const updateQty = useStore(s => s.updateQty);
+    const removeFromCart = useStore(s => s.removeFromCart);
+    const clearCart = useStore(s => s.clearCart);
     const navigate = useNavigate();
 
     const total = cart.reduce((s, c) => {

@@ -1,3 +1,4 @@
+import { loadPayments, openPayment } from '../../lib/sdk';
 import React, { useState } from 'react';
 import { ShoppingBag, X, Send, Bot, CheckCircle } from 'lucide-react';
 import toast from 'react-hot-toast';
@@ -6,7 +7,10 @@ import { processShoppingQuery, placeOrder, createRazorpayOrder, verifyPayment } 
 import { money } from '../../lib/utils';
 
 export default function ShoppingAgentWidget() {
-    const { token, user, shoppingAgentOpen: open, toggleShoppingAgent } = useStore();
+    const token = useStore(s => s.token);
+    const user = useStore(s => s.user);
+    const open = useStore(s => s.shoppingAgentOpen);
+    const toggleShoppingAgent = useStore(s => s.toggleShoppingAgent);
     const [query, setQuery] = useState('');
     const [result, setResult] = useState(null);
     const [loading, setLoading] = useState(false);
@@ -43,6 +47,7 @@ export default function ShoppingAgentWidget() {
                 toast.success('Order placed! 🎉');
             } else {
                 // Razorpay flow
+                await loadPayments();
                 if (!window.Razorpay) { toast.error('Razorpay not loaded'); setOrdering(false); return; }
                 const res = await placeOrder(token, result.orderData);
                 const oid = res?.order?.id || res?.order_id || res?.id;
@@ -67,8 +72,7 @@ export default function ShoppingAgentWidget() {
                     prefill: { name: user?.name, email: user?.email },
                     theme: { color: '#d4af37' },
                 };
-                const rzp = new window.Razorpay(options);
-                rzp.open();
+                await openPayment(options);
             }
         } catch (e) {
             toast.error(e.message || 'Order failed');

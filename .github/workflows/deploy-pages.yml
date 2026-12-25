@@ -32,6 +32,8 @@ jobs:
           cache-dependency-path: frontend-react/package-lock.json
       - name: Install React dependencies
         run: npm --prefix frontend-react ci
+      - name: Test client request and checkout behavior
+        run: node --test frontend-react/test/*.test.js
       - name: Build React and legacy frontends
         run: npm run build
         env:

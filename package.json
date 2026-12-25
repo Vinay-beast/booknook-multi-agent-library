@@ -7,6 +7,9 @@
     "node": "22.x"
   },
   "scripts": {
+    "db:init": "node backend/db/init.js",
+    "check:agents": "node backend/scripts/check-agents.js",
+    "test": "node --test backend/test/*.test.js frontend-react/test/*.test.js",
     "dev": "npm --prefix frontend-react run dev",
     "dev:backend": "npm --prefix backend run dev",
     "build": "node scripts/build-pages.mjs",

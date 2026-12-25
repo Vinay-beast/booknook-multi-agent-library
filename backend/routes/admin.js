@@ -7,6 +7,19 @@ const { v4: uuidv4 } = require('uuid');
 
 router.use(auth, adminOnly);
 
+// Checks send only synthetic prompts and never expose provider credentials.
+let activeCheck;
+router.post('/services/check', async (req, res, next) => {
+    try {
+        if (!activeCheck) {
+            activeCheck = require('../services/health').checkServices().finally(() => { activeCheck = null; });
+        }
+        const services = await activeCheck;
+        const [rows] = await pool.query('SELECT count(*) AS pages, count(DISTINCT book_id) AS books FROM book_pages');
+        res.json({ services, index: rows[0] });
+    } catch (err) { next(err); }
+});
+
 /**
  * GET /api/admin/orders
  */
@@ -97,8 +110,7 @@ router.get('/users', async (req, res) => {
 router.post('/books', async (req, res) => {
     try {
         // generate an id if client didn't provide one
-        // using a short id like 'b' + timestamp to remain compatible with previous id format
-        const id = req.body.id || ('b' + Date.now().toString().slice(-8));
+        const id = req.body.id || ('b' + uuidv4());
         const { title, author, price = 0, stock = 0, description = null, image_url = null, cover = null } = req.body;
 
         const sql = `INSERT INTO books (id, title, author, price, stock, description, image_url, cover, created_at)
@@ -235,7 +247,7 @@ router.get('/stats', async (req, res) => {
         const [revenueRows] = await pool.query(`
             SELECT DATE(created_at) as day, SUM(total) as revenue, COUNT(*) as count
             FROM orders
-            WHERE created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)
+            WHERE created_at >= NOW() - INTERVAL '7 days'
               AND payment_status = 'completed'
             GROUP BY DATE(created_at)
             ORDER BY day ASC
@@ -265,7 +277,7 @@ router.get('/stats', async (req, res) => {
         const [newUsersRows] = await pool.query(`
             SELECT id, name, email, created_at
             FROM users
-            WHERE created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)
+            WHERE created_at >= NOW() - INTERVAL '7 days'
             ORDER BY created_at DESC
         `);
         res.json({

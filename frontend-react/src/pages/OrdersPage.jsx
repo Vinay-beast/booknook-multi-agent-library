@@ -70,7 +70,7 @@ function OrderCard({ order, displayNum, bookImages = {} }) {
                         {items.map((item, i) => (
                             <div key={i} className="flex gap-3 items-start">
                                 <div className="w-14 h-20 rounded-lg bg-brand-soft flex-shrink-0 overflow-hidden border border-black/[0.06]">
-                                    {(item.image_url || bookImages[item.book_id]) ? <img src={item.image_url || bookImages[item.book_id]} alt="" className="w-full h-full object-cover" /> : <div className="w-full h-full flex items-center justify-center"><BookOpen className="w-4 h-4 text-brand-gold/30" /></div>}
+                                    {(item.image_url || bookImages[item.book_id]) ? <img loading="lazy" decoding="async" src={item.image_url || bookImages[item.book_id]} alt="" className="w-full h-full object-cover" /> : <div className="w-full h-full flex items-center justify-center"><BookOpen className="w-4 h-4 text-brand-gold/30" /></div>}
                                 </div>
                                 <div className="flex-1 min-w-0">
                                     <p className="text-sm text-white font-medium truncate">{item.title || item.book_title || (item.book_id ? `Book #${item.book_id}` : 'Book')}</p>
@@ -122,7 +122,7 @@ function OrderCard({ order, displayNum, bookImages = {} }) {
 }
 
 export default function OrdersPage() {
-    const { token } = useStore();
+    const token = useStore(s => s.token);
     const [orders, setOrders] = useState([]);
     const [loading, setLoading] = useState(true);
     const [filter, setFilter] = useState('all');
@@ -135,13 +135,19 @@ export default function OrdersPage() {
             const deduped = dedupeOrders(Array.isArray(res) ? res : (res?.orders || []));
             setOrders(deduped);
 
-            // Fetch cover images for all unique book IDs (frontend-only, no backend change needed)
+            // Only look up missing covers and bound simultaneous requests.
             const allItems = deduped.flatMap(o => o.items || o.order_items || []);
-            const uniqueIds = [...new Set(allItems.map(i => i.book_id).filter(Boolean))];
+            const uniqueIds = [...new Set(allItems.filter(i => !i.image_url).map(i => i.book_id).filter(Boolean))];
             if (uniqueIds.length > 0) {
-                const results = await Promise.all(uniqueIds.map(id => getBookById(id).catch(() => null)));
                 const map = {};
-                results.forEach((book, idx) => { if (book?.image_url) map[uniqueIds[idx]] = book.image_url; });
+                const remaining = uniqueIds.values();
+                async function loadCovers() {
+                    for (const id of remaining) {
+                        const book = await getBookById(id).catch(() => null);
+                        if (book?.image_url) map[id] = book.image_url;
+                    }
+                }
+                await Promise.all(Array.from({ length: Math.min(4, uniqueIds.length) }, loadCovers));
                 setBookImages(map);
             }
         } catch { setOrders([]); }

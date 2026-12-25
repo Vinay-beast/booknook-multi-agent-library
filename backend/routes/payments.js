@@ -237,7 +237,7 @@ router.post('/webhook', async (req, res) => {
 async function handlePaymentCaptured(payment) {
     try {
         await pool.query(
-            'UPDATE orders SET payment_status = "captured" WHERE razorpay_payment_id = ?',
+            "UPDATE orders SET payment_status = 'captured' WHERE razorpay_payment_id = ?",
             [payment.id]
         );
         console.log('Payment captured for payment ID:', payment.id);
@@ -249,7 +249,7 @@ async function handlePaymentCaptured(payment) {
 async function handlePaymentFailed(payment) {
     try {
         await pool.query(
-            'UPDATE orders SET payment_status = "failed" WHERE razorpay_payment_id = ?',
+            "UPDATE orders SET payment_status = 'failed' WHERE razorpay_payment_id = ?",
             [payment.id]
         );
         console.log('Payment failed for payment ID:', payment.id);

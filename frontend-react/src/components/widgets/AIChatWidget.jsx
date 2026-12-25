@@ -7,7 +7,11 @@ import { chatRecommendation } from '../../lib/api';
 const WELCOME = 'Hi! I\'m your AI book assistant. Ask me for recommendations, genre suggestions, or anything about our catalog!';
 
 export default function AIChatWidget() {
-    const { token, addToCart, setActiveBook, aiChatOpen: open, toggleAiChat } = useStore();
+    const token = useStore(s => s.token);
+    const addToCart = useStore(s => s.addToCart);
+    const setActiveBook = useStore(s => s.setActiveBook);
+    const open = useStore(s => s.aiChatOpen);
+    const toggleAiChat = useStore(s => s.toggleAiChat);
     const [messages, setMessages] = useState([{ role: 'bot', text: WELCOME }]);
     const [input, setInput] = useState('');
     const [loading, setLoading] = useState(false);

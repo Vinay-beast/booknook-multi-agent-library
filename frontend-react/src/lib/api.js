@@ -1,4 +1,4 @@
-const API_BASE = import.meta.env.VITE_API_URL ?? '/api';
+const API_BASE = import.meta.env?.VITE_API_URL ?? '/api';
 const TIMEOUT_MS = 30000;
 
 // ---------- Token ----------
@@ -6,6 +6,7 @@ let __token = null;
 try { __token = localStorage.getItem('token') || null; } catch { }
 
 export function setAuthToken(t) {
+    if (t !== __token) resetReads();
     __token = t || null;
     try { t ? localStorage.setItem('token', t) : localStorage.removeItem('token'); } catch { }
 }
@@ -19,16 +20,51 @@ function authHeader(t) {
 
 // ---------- Core fetch ----------
 async function fetchTimeout(url, opts = {}, ms = TIMEOUT_MS) {
-    const ctrl = new AbortController();
-    const id = setTimeout(() => ctrl.abort(), ms);
-    try { return await fetch(url, { ...opts, signal: ctrl.signal }); }
-    finally { clearTimeout(id); }
+    const timeout = AbortSignal.timeout(ms);
+    const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+    return fetch(url, { ...opts, signal });
 }
 
-async function request(endpoint, { method = 'GET', body = null, token = null, headers = {}, timeoutMs = TIMEOUT_MS, retry = 1 } = {}) {
+const pending = new Map();
+const catalog = new Map();
+let generation = 0;
+function resetReads() {
+    generation++;
+    pending.clear();
+    catalog.clear();
+}
+
+function request(endpoint, options = {}) {
+    const method = options.method ?? 'GET';
+    if (method !== 'GET' && endpoint !== '/reviews/ratings/bulk') {
+        resetReads();
+        return send(endpoint, options).finally(resetReads);
+    }
+    const key = JSON.stringify([options.token || __token, endpoint, options.body]);
+    const cacheable = endpoint.startsWith('/books?') || endpoint.startsWith('/books/search?');
+    const hit = catalog.get(key);
+    if (!options.refresh && hit && hit.until > Date.now()) return Promise.resolve(hit.value);
+    // A caller with its own cancellation signal must never cancel another caller.
+    if (!options.signal && pending.has(key)) return pending.get(key);
+    const revision = generation;
+    const task = send(endpoint, options).then(value => {
+        if (cacheable && generation === revision && !options.signal?.aborted) {
+            if (catalog.size >= 12) catalog.delete(catalog.keys().next().value);
+            catalog.set(key, { value, until: Date.now() + 15000 });
+        }
+        return value;
+    }).finally(() => {
+        if (pending.get(key) === task) pending.delete(key);
+    });
+    if (!options.signal) pending.set(key, task);
+    return task;
+}
+
+async function send(endpoint, { method = 'GET', body = null, token = null, headers = {}, timeoutMs = TIMEOUT_MS, signal } = {}) {
+    const retry = method === 'GET' ? 1 : 0;
     const url = `${API_BASE}${endpoint}`;
     const baseHeaders = { 'Content-Type': 'application/json', ...authHeader(token), ...headers };
-    const opts = { method, headers: baseHeaders, body: body != null ? JSON.stringify(body) : undefined };
+    const opts = { method, signal, headers: baseHeaders, body: body != null ? JSON.stringify(body) : undefined };
 
     let lastErr;
     for (let attempt = 0; attempt <= retry; attempt++) {
@@ -46,7 +82,7 @@ async function request(endpoint, { method = 'GET', body = null, token = null, he
         } catch (err) {
             lastErr = err;
             const is4xx = err?.status >= 400 && err?.status < 500;
-            if (is4xx || attempt === retry) break;
+            if (signal?.aborted || is4xx || attempt === retry) break;
             await new Promise(r => setTimeout(r, 300 * (attempt + 1)));
         }
     }
@@ -55,9 +91,11 @@ async function request(endpoint, { method = 'GET', body = null, token = null, he
 
 async function upload(endpoint, formData, { token = null, method = 'POST', timeoutMs = TIMEOUT_MS } = {}) {
     const url = `${API_BASE}${endpoint}`;
+    resetReads();
     const headers = { ...authHeader(token) };
     const res = await fetchTimeout(url, { method, headers, body: formData }, timeoutMs);
     const text = await res.text();
+    resetReads();
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = text || null; }
     if (!res.ok) {
@@ -126,13 +164,13 @@ export async function addAddress(token, addr) { return POST('/users/addresses', 
 export async function deleteAddress(token, id) { return DEL(`/users/addresses/${id}`, { token }); }
 
 // ---------- Books ----------
-export async function getBooks(page = 1, limit = 20) {
-    const res = await GET(`/books?page=${page}&limit=${limit}`);
+export async function getBooks(page = 1, limit = 20, signal, refresh = false) {
+    const res = await GET(`/books?page=${page}&limit=${limit}`, { signal, refresh });
     const books = (res?.books || res || []).map(mapBook);
     return { books, total: res?.total ?? books.length };
 }
-export async function searchBooks(query, page = 1, limit = 20) {
-    const res = await GET(`/books/search?query=${encodeURIComponent(query)}&page=${page}&limit=${limit}`);
+export async function searchBooks(query, page = 1, limit = 20, signal) {
+    const res = await GET(`/books/search?query=${encodeURIComponent(query)}&page=${page}&limit=${limit}`, { signal });
     const books = (res?.books || res || []).map(mapBook);
     return { books, total: res?.total ?? books.length };
 }
@@ -208,14 +246,14 @@ export async function submitReview(token, bookId, rating, reviewText) { return P
 export async function deleteReview(token, bookId) { return DEL(`/reviews/${bookId}`, { token }); }
 
 // ---------- Google Books ----------
-export async function searchGoogleBooks(token, query, maxResults = 20) { return GET(`/google-books/search?q=${encodeURIComponent(query)}&maxResults=${maxResults}`, { token }); }
+export async function searchGoogleBooks(token, query, maxResults = 20, signal) { return GET(`/google-books/search?q=${encodeURIComponent(query)}&maxResults=${maxResults}`, { token, signal }); }
 export async function importGoogleBook(token, bookData) { return POST('/google-books/import', bookData, { token }); }
 export async function bulkImportGoogleBooks(token, books) { return POST('/google-books/bulk-import', { books }, { token }); }
 
 // ---------- AI ----------
-export async function chatRecommendation(token, message) { return POST('/recommendations/chat', { message }, { token }); }
-export async function processShoppingQuery(token, query) { return POST('/shopping-agent/process', { query }, { token }); }
-export async function processResolutionQuery(token, query) { return POST('/resolution-agent/process', { query }, { token }); }
+export async function chatRecommendation(token, message) { return POST('/recommendations/chat', { message }, { token, timeoutMs: 90000 }); }
+export async function processShoppingQuery(token, query) { return POST('/shopping-agent/process', { query }, { token, timeoutMs: 90000 }); }
+export async function processResolutionQuery(token, query) { return POST('/resolution-agent/process', { query }, { token, timeoutMs: 90000 }); }
 export async function getPaymentIssues(token) { return GET('/resolution-agent/payment-issues', { token }); }
 export async function resolvePayment(token, orderId) { return POST(`/resolution-agent/resolve-payment/${orderId}`, {}, { token }); }
 export async function simulatePaymentFailure(token) { return POST('/resolution-agent/demo/simulate-failure', {}, { token }); }
@@ -224,7 +262,7 @@ export async function getLastOrder(token) { return GET('/resolution-agent/last-o
 // ---------- Book Search (image) ----------
 export async function searchBookByImage(token, imageFile) {
     const fd = new FormData(); fd.append('image', imageFile);
-    return upload('/book-search/image', fd, { token, timeoutMs: 60000 });
+    return upload('/book-search/image', fd, { token, timeoutMs: 95000 });
 }
 
 // ---------- Reading Progress ----------
@@ -234,7 +272,7 @@ export async function saveReadingProgress(token, bookId, currentPage, totalPages
 export async function resetReadingProgress(token, bookId) { return DEL(`/reading-progress/${bookId}`, { token }); }
 
 // ---------- Summaries ----------
-export async function generateBookSummary(token, bookId, startPage = null, endPage = null) { return POST('/summaries/generate', { bookId, startPage, endPage }, { token }); }
+export async function generateBookSummary(token, bookId, startPage = null, endPage = null, refresh = false) { return POST('/summaries/generate', { bookId, startPage, endPage, refresh }, { token, timeoutMs: 90000 }); }
 
 // ---------- Payments ----------
 export async function createRazorpayOrder(token, amount, orderId) {
@@ -245,3 +283,7 @@ export async function verifyPayment(token, razorpayResponse, booknookOrderId) {
 }
 
 export const API_BASE_URL = API_BASE;
+
+export function checkServices(token) {
+    return POST('/admin/services/check', {}, { token, timeoutMs: 45000 });
+}

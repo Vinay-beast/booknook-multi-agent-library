@@ -118,7 +118,7 @@ router.post('/', auth, async (req, res) => {
                     throw new Error('Invalid order item data');
                 }
 
-                const [rows] = await conn.query('SELECT price, stock FROM books WHERE id = ?', [item.book_id]);
+                const [rows] = await conn.query('SELECT price, stock FROM books WHERE id = ? FOR UPDATE', [item.book_id]);
                 if (!rows.length) throw new Error(`Book ${item.book_id} not found`);
 
                 const book = rows[0];
@@ -322,7 +322,7 @@ router.get('/', auth, async (req, res) => {
         }
         const orderIds = orders.map(o => o.id);
         const [items] = await pool.query(
-            'SELECT * FROM order_items WHERE order_id IN (?)',
+            'SELECT * FROM order_items WHERE order_id = ANY(?)',
             [orderIds]
         );
         for (const order of orders) {

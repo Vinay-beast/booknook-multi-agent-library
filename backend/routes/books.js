@@ -22,9 +22,10 @@ router.get('/', async (req, res) => {
 
     // Single query using window function instead of two separate queries
     const [books] = await pool.query(
-      `SELECT id, title, author, category, price, stock, image_url, created_at,
+      `SELECT id, title, author, category, price, stock, description, image_url, google_books_id, created_at,
               COUNT(*) OVER() AS total_count
        FROM books
+       ORDER BY created_at DESC, id
        LIMIT $1 OFFSET $2`,
       [limit, offset]
     );
@@ -62,10 +63,11 @@ router.get('/search', async (req, res) => {
     if (cached) return res.json(cached);
 
     const [books] = await pool.query(
-      `SELECT id, title, author, category, price, stock, image_url, created_at,
+      `SELECT id, title, author, category, price, stock, description, image_url, google_books_id, created_at,
               COUNT(*) OVER() AS total_count
        FROM books
        WHERE title ILIKE $1 OR author ILIKE $1
+       ORDER BY created_at DESC, id
        LIMIT $2 OFFSET $3`,
       [`%${query}%`, limit, offset]
     );
@@ -109,4 +111,5 @@ router.get('/:id', async (req, res) => {
   }
 });
 
+router.clearCache = () => booksCache.flushAll();
 module.exports = router;

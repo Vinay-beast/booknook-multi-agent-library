@@ -1,21 +1,27 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { Camera, X, Upload, Search, BookOpen, Loader2, ShoppingCart, Eye } from 'lucide-react';
 import toast from 'react-hot-toast';
 import useStore from '../../store/useStore';
 import { searchBookByImage } from '../../lib/api';
 
 export default function BookSearchWidget() {
-    const { token, addToCart, setActiveBook } = useStore();
+    const token = useStore(s => s.token);
+    const addToCart = useStore(s => s.addToCart);
+    const setActiveBook = useStore(s => s.setActiveBook);
     const [open, setOpen] = useState(false);
+    const [source, setSource] = useState('');
     const [results, setResults] = useState([]);
     const [loading, setLoading] = useState(false);
     const [preview, setPreview] = useState(null);
     const fileRef = useRef(null);
 
+    useEffect(() => () => { if (preview) URL.revokeObjectURL(preview); }, [preview]);
+
     function handleFile(file) {
         if (!file || !file.type.startsWith('image/')) { toast.error('Please select an image file'); return; }
         if (file.size > 5 * 1024 * 1024) { toast.error('Image must be under 5MB'); return; }
         const url = URL.createObjectURL(file);
+        setSource('');
         setPreview(url);
         setResults([]);
         uploadAndSearch(file);
@@ -25,6 +31,9 @@ export default function BookSearchWidget() {
         setLoading(true);
         try {
             const res = await searchBookByImage(token, file);
+            if (res?.success === false) throw new Error(res.message || "Image recognition is unavailable. Try searching by title.");
+            const { source, page } = res?.result || {};
+            setSource([res?.agentInsights?.ocr?.agent, source, page && 'Page ' + page].filter(Boolean).join(' / '));
             if (res?.found && res?.result?.book) {
                 // Backend found an exact match in our catalog
                 const b = res.result.book;
@@ -33,7 +42,7 @@ export default function BookSearchWidget() {
                 setResults([{ ...b, image_url: coverUrl }]);
             } else if (res?.result?.identifiedTitle) {
                 // Identified by AI but not in our catalog
-                toast(`Identified as "${res.result.identifiedTitle}" but not in our catalog`, { icon: '📚' });
+                toast(`AI suggests "${res.result.identifiedTitle}" but not in our catalog`, { icon: '📚' });
                 setResults([]);
             } else {
                 toast('No matching books found', { icon: '📚' });
@@ -47,6 +56,7 @@ export default function BookSearchWidget() {
     }
 
     function reset() {
+        setSource('');
         setPreview(null);
         setResults([]);
         if (fileRef.current) fileRef.current.value = '';
@@ -111,6 +121,7 @@ export default function BookSearchWidget() {
                             </div>
                         )}
 
+                        {source && <p className="text-xs text-muted" role="status">{source}</p>}
                         {/* Results */}
                         {results.length > 0 && (
                             <div className="space-y-2">

@@ -1,27 +1,27 @@
-import React, { useEffect } from 'react';
+import React, { lazy, Suspense, useEffect } from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
 import useStore from './store/useStore';
 import { getToken, getWishlist } from './lib/api';
 
 // Pages
 import LoginPage from './pages/LoginPage';
-import RegisterPage from './pages/RegisterPage';
-import HomePage from './pages/HomePage';
-import CatalogPage from './pages/CatalogPage';
-import CheckoutPage from './pages/CheckoutPage';
-import OrdersPage from './pages/OrdersPage';
-import ProfilePage from './pages/ProfilePage';
-import AdminPage from './pages/AdminPage';
-import SupportPage from './pages/SupportPage';
+const RegisterPage = lazy(() => import('./pages/RegisterPage'));
+const HomePage = lazy(() => import('./pages/HomePage'));
+const CatalogPage = lazy(() => import('./pages/CatalogPage'));
+const CheckoutPage = lazy(() => import('./pages/CheckoutPage'));
+const OrdersPage = lazy(() => import('./pages/OrdersPage'));
+const ProfilePage = lazy(() => import('./pages/ProfilePage'));
+const AdminPage = lazy(() => import('./pages/AdminPage'));
+const SupportPage = lazy(() => import('./pages/SupportPage'));
 
 // Layout components (shown on authenticated pages)
 import Navbar from './components/Navbar';
-import CartDrawer from './components/CartDrawer';
-import BookModal from './components/BookModal';
-import ReaderModal from './components/ReaderModal';
-import AIChatWidget from './components/widgets/AIChatWidget';
-import ShoppingAgentWidget from './components/widgets/ShoppingAgentWidget';
-import BookSearchWidget from './components/widgets/BookSearchWidget';
+const CartDrawer = lazy(() => import('./components/CartDrawer'));
+const BookModal = lazy(() => import('./components/BookModal'));
+const ReaderModal = lazy(() => import('./components/ReaderModal'));
+const AIChatWidget = lazy(() => import('./components/widgets/AIChatWidget'));
+const ShoppingAgentWidget = lazy(() => import('./components/widgets/ShoppingAgentWidget'));
+const BookSearchWidget = lazy(() => import('./components/widgets/BookSearchWidget'));
 
 // ---------- Guards ----------
 function AuthGuard({ children }) {
@@ -45,24 +45,39 @@ function GuestGuard({ children }) {
 }
 
 // ---------- App shell for authenticated pages ----------
+function Overlays() {
+    const active = useStore(s => s.activeBookId);
+    const reader = useStore(s => s.readerBookId);
+    const cart = useStore(s => s.cartOpen);
+    return (
+        <Suspense fallback={null}>
+            {cart && <CartDrawer />}
+            {active && <BookModal key={active} />}
+            {reader && <ReaderModal key={reader} />}
+        </Suspense>
+    );
+}
+
 function AppShell({ children }) {
     return (
         <>
             <Navbar />
             <main className="min-h-screen bg-brand-dark pt-16">{children}</main>
-            <CartDrawer />
-            <BookModal />
-            <ReaderModal />
-            <AIChatWidget />
-            <ShoppingAgentWidget />
-            <BookSearchWidget />
+            <Overlays />
+            <Suspense fallback={null}>
+                <AIChatWidget />
+                <ShoppingAgentWidget />
+                <BookSearchWidget />
+            </Suspense>
         </>
     );
 }
 
 // ---------- Token bootstrap ----------
 function TokenBootstrap() {
-    const { token, setAuth, setWishlist } = useStore();
+    const token = useStore(s => s.token);
+    const setAuth = useStore(s => s.setAuth);
+    const setWishlist = useStore(s => s.setWishlist);
     useEffect(() => {
         if (!token) {
             const saved = getToken();
@@ -70,7 +85,7 @@ function TokenBootstrap() {
                 const cachedUser = (() => { try { return JSON.parse(localStorage.getItem('user_cache') || 'null'); } catch { return null; } })();
                 setAuth(saved, cachedUser);
                 // Bootstrap wishlist so heart icons show correctly everywhere
-                getWishlist(saved).then(data => setWishlist(data)).catch(() => { });
+                getWishlist(saved).then(data => { if (getToken() === saved) setWishlist(data); }).catch(() => { });
             }
         }
     }, []);
@@ -82,6 +97,7 @@ export default function App() {
     return (
         <>
             <TokenBootstrap />
+            <Suspense fallback={<div role="status" className="p-8 text-center">Loading...</div>}>
             <Routes>
                 {/* Public */}
                 <Route path="/" element={<GuestGuard><LoginPage /></GuestGuard>} />
@@ -110,6 +126,7 @@ export default function App() {
                 {/* Fallback */}
                 <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
+            </Suspense>
         </>
     );
 }

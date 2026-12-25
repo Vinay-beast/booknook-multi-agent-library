@@ -12,7 +12,11 @@ const QUICK_ACTIONS = [
 ];
 
 export default function SupportPage() {
-    const { token, supportTab: tab, setSupportTab: setTab, supportMessages: messages, setSupportMessages: setMessages } = useStore();
+    const token = useStore(s => s.token);
+    const tab = useStore(s => s.supportTab);
+    const setTab = useStore(s => s.setSupportTab);
+    const messages = useStore(s => s.supportMessages);
+    const setMessages = useStore(s => s.setSupportMessages);
     const navigate = useNavigate();
     const [input, setInput] = useState('');
     const [loading, setLoading] = useState(false);

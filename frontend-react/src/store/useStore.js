@@ -17,7 +17,8 @@ const useStore = create((set, get) => ({
     setAuthError(msg) { set({ authError: msg }); },
     logout() {
         clearAuthToken();
-        set({ token: null, user: null, cart: [], wishlistIds: new Set(), giftCount: 0 });
+        try { localStorage.removeItem('user_cache'); } catch { }
+        set({ ...useStore.getInitialState(), theme: get().theme });
     },
 
     // ---------- Cart ----------

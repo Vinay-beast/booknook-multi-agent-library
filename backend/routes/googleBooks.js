@@ -3,30 +3,21 @@ const router = require('express').Router();
 const pool = require('../config/database');
 const auth = require('../middleware/auth');
 const adminOnly = require('../middleware/admin');
-const https = require('https');
 
 // Google Books API base URL (no API key needed for basic search)
 const GOOGLE_BOOKS_API = 'https://www.googleapis.com/books/v1/volumes';
 
 // Helper function to fetch from Google Books API
-function fetchGoogleBooks(query, maxResults = 20) {
-    return new Promise((resolve, reject) => {
-        const apiKey = process.env.GOOGLE_BOOKS_API_KEY ? `&key=${process.env.GOOGLE_BOOKS_API_KEY}` : '';
-        const url = `${GOOGLE_BOOKS_API}?q=${encodeURIComponent(query)}&maxResults=${maxResults}&printType=books${apiKey}`;
+async function fetchGoogleBooks(query, maxResults = 20) {
+    const url = new URL(GOOGLE_BOOKS_API);
+    url.search = new URLSearchParams({ q: query, maxResults, printType: 'books' });
+    return requestBooks(url);
+}
 
-        https.get(url, (res) => {
-            let data = '';
-            res.on('data', chunk => data += chunk);
-            res.on('end', () => {
-                try {
-                    const parsed = JSON.parse(data);
-                    resolve(parsed);
-                } catch (e) {
-                    reject(new Error('Failed to parse Google Books response'));
-                }
-            });
-        }).on('error', reject);
-    });
+async function requestBooks(url) {
+    if (process.env.GOOGLE_BOOKS_API_KEY) url.searchParams.set('key', process.env.GOOGLE_BOOKS_API_KEY);
+    const response = await fetch(url, { signal: AbortSignal.timeout(12000) });
+    return response.json();
 }
 
 // Transform Google Books item to our format
@@ -121,22 +112,7 @@ router.get('/details/:googleBooksId', auth, adminOnly, async (req, res) => {
     try {
         const { googleBooksId } = req.params;
 
-        const apiKey = process.env.GOOGLE_BOOKS_API_KEY ? `?key=${process.env.GOOGLE_BOOKS_API_KEY}` : '';
-        const url = `${GOOGLE_BOOKS_API}/${googleBooksId}${apiKey}`;
-
-        const result = await new Promise((resolve, reject) => {
-            https.get(url, (httpRes) => {
-                let data = '';
-                httpRes.on('data', chunk => data += chunk);
-                httpRes.on('end', () => {
-                    try {
-                        resolve(JSON.parse(data));
-                    } catch (e) {
-                        reject(new Error('Failed to parse response'));
-                    }
-                });
-            }).on('error', reject);
-        });
+        const result = await requestBooks(new URL(GOOGLE_BOOKS_API + '/' + encodeURIComponent(googleBooksId)));
 
         if (result.error) {
             return res.status(404).json({ message: 'Book not found on Google Books' });

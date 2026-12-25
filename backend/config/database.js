@@ -1,16 +1,22 @@
 const { Pool } = require('pg');
 
+const connectionString = process.env.DATABASE_URL;
 const pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
-    ssl: { rejectUnauthorized: false } // Required for Supabase connections
+    connectionString,
+    max: 5,
+    idleTimeoutMillis: 15000,
+    connectionTimeoutMillis: 15000,
+    // Neon supplies sslmode in its URL. Local PostgreSQL fixtures use loopback.
+    ...(!connectionString || /[?&]sslmode=/.test(connectionString) || /@(127\.0\.0\.1|localhost)[:/]/.test(connectionString)
+        ? {} : { ssl: { rejectUnauthorized: true } })
 });
+pool.on('error', err => console.error('Idle PostgreSQL connection closed', err.code));
 
 // Helper function to convert MySQL '?' to Postgres '$1, $2...'
 const convertQuery = (text) => {
     let index = 1;
-    // Postges uses "= ANY($1)" for arrays instead of "IN ($1)"
-    let pgQuery = text.replace(/\bIN\s*\(\s*\?\s*\)/gi, '= ANY(?)');
-    pgQuery = pgQuery.replace(/\?/g, () => `$${index++}`);
+    // Only array parameters need ANY. A list with a single scalar still uses IN.
+    let pgQuery = text.replace(/\?/g, () => '$' + index++);
 
     // Automatically append 'RETURNING id' to INSERT statements if not present
     if (/INSERT\s+INTO/i.test(pgQuery) && !/\bRETURNING\b/i.test(pgQuery)) {
@@ -19,7 +25,7 @@ const convertQuery = (text) => {
     return pgQuery;
 };
 
-const handleResult = (result, pgQuery) => {
+const handleResult = result => {
     if (result.command === 'SELECT') {
         return [result.rows, result.fields];
     }
@@ -29,24 +35,20 @@ const handleResult = (result, pgQuery) => {
         affectedRows: result.rowCount,
         changedRows: result.rowCount
     };
-    if (result.command === 'INSERT') {
-        console.log('INSERT query executed:', pgQuery);
-        console.log('pg returned rows:', result.rows);
-        console.log('Mapped mysqlResult:', mysqlResult);
-    }
     return [mysqlResult, result.fields];
 };
 
 const dbWrapper = {
+    end: () => pool.end(),
     query: async (text, params) => {
         const pgQuery = convertQuery(text);
         const result = await pool.query(pgQuery, params);
-        return handleResult(result, pgQuery);
+        return handleResult(result);
     },
     execute: async (text, params) => {
         const pgQuery = convertQuery(text);
         const result = await pool.query(pgQuery, params);
-        return handleResult(result, pgQuery);
+        return handleResult(result);
     },
     getConnection: async () => {
         const client = await pool.connect();
@@ -54,12 +56,12 @@ const dbWrapper = {
             query: async (text, params) => {
                 const pgQuery = convertQuery(text);
                 const result = await client.query(pgQuery, params);
-                return handleResult(result, pgQuery);
+                return handleResult(result);
             },
             execute: async (text, params) => {
                 const pgQuery = convertQuery(text);
                 const result = await client.query(pgQuery, params);
-                return handleResult(result, pgQuery);
+                return handleResult(result);
             },
             beginTransaction: () => client.query('BEGIN'),
             commit: () => client.query('COMMIT'),

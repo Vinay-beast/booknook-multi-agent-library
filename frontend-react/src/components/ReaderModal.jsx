@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { loadScript } from '../lib/sdk';
+import React, { useState, useEffect, useRef } from 'react';
 import { X, ChevronLeft, ChevronRight, ZoomIn, ZoomOut, RotateCcw, Maximize2, Minimize2, Cpu } from 'lucide-react';
 import toast from 'react-hot-toast';
 import useStore from '../store/useStore';
@@ -44,7 +45,9 @@ function SummaryMarkdown({ text }) {
 }
 
 export default function ReaderModal() {
-    const { readerBookId, closeReader, token } = useStore();
+    const readerBookId = useStore(s => s.readerBookId);
+    const closeReader = useStore(s => s.closeReader);
+    const token = useStore(s => s.token);
     const [pdfUrl, setPdfUrl] = useState(null);
     const [currentPage, setCurrentPage] = useState(1);
     const [totalPages, setTotalPages] = useState(0);
@@ -61,7 +64,7 @@ export default function ReaderModal() {
     const [bookTitle, setBookTitle] = useState('');
     const canvasRef = useRef(null);
     const pdfRef = useRef(null);
-    const saveTimerRef = useRef(null);
+    const pendingSave = useRef(null);
 
     // Load PDF when modal opens
     useEffect(() => {
@@ -77,90 +80,95 @@ export default function ReaderModal() {
         setBlurred(false);
         pdfRef.current = null;
 
-        getBookReadingAccess(token, readerBookId)
-            .then(data => {
+        let disposed = false;
+        Promise.all([getBookReadingAccess(token, readerBookId), getBookProgress(token, readerBookId).catch(() => null)])
+            .then(([data, progress]) => {
+                if (disposed) return;
                 if (!data?.readingUrl && !data?.title) { toast.error(data?.message || 'No reading access'); closeReader(); return; }
                 // Use backend proxy to avoid Azure CORS issues
-                setPdfUrl(`${import.meta.env.VITE_API_URL ?? '/api'}/secure-reader/${readerBookId}?token=${encodeURIComponent(token)}`);
+                setPdfUrl(`${import.meta.env.VITE_API_URL ?? '/api'}/secure-reader/${readerBookId}`);
                 setBookTitle(data.title || '');
-                // Restore progress
-                return getBookProgress(token, readerBookId).then(p => {
-                    if (p?.current_page) setCurrentPage(p.current_page);
-                    if (p?.total_pages) setTotalPages(p.total_pages);
-                }).catch(() => { });
+                if (progress?.current_page) setCurrentPage(Number(progress.current_page));
             })
-            .catch(e => { toast.error(e.message || 'Failed to load book'); closeReader(); })
-            .finally(() => setLoading(false));
-    }, [readerBookId]);
+            .catch(e => {
+                if (!disposed) { toast.error(e.message || 'Failed to load book'); closeReader(); }
+            })
+            .finally(() => { if (!disposed) setLoading(false); });
+        return () => { disposed = true; };
+    }, [readerBookId, token, closeReader]);
 
-    // Render PDF page using PDF.js (CDN)
-    const renderPage = useCallback(async (pageNum) => {
-        if (!pdfRef.current || !canvasRef.current) return;
-        setRendering(true);
-        try {
-            const page = await pdfRef.current.getPage(pageNum);
-            const viewport = page.getViewport({ scale });
-            const canvas = canvasRef.current;
-            canvas.height = viewport.height;
-            canvas.width = viewport.width;
-            const ctx = canvas.getContext('2d');
-            await page.render({ canvasContext: ctx, viewport }).promise;
-        } catch { } finally { setRendering(false); }
-    }, [scale]);
-
-    // Load PDF.js and render when url is ready
     useEffect(() => {
         if (!pdfUrl) return;
-
+        let disposed = false;
+        let task;
         async function loadPdf() {
-            try {
-                // PDF.js loaded via CDN in index.html window.pdfjsLib
-                let lib = window.pdfjsLib;
-                if (!lib) {
-                    await new Promise((res, rej) => {
-                        const s = document.createElement('script');
-                        s.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
-                        s.onload = res; s.onerror = rej;
-                        document.head.appendChild(s);
-                    });
-                    lib = window.pdfjsLib;
-                }
-                lib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-                const pdf = await lib.getDocument({ url: pdfUrl, withCredentials: false }).promise;
-                pdfRef.current = pdf;
-                setTotalPages(pdf.numPages);
-                setPdfLoaded(true);
-            } catch (e) { console.error('PDF load error:', e); toast.error('Failed to load PDF'); }
+            const base = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
+            if (!window.pdfjsLib) await loadScript(base + 'pdf.min.js');
+            if (disposed) return;
+            const lib = window.pdfjsLib;
+            lib.GlobalWorkerOptions.workerSrc = base + 'pdf.worker.min.js';
+            task = lib.getDocument({ url: pdfUrl, httpHeaders: { Authorization: "Bearer " + token }, withCredentials: false });
+            const pdf = await task.promise;
+            if (disposed) return;
+            pdfRef.current = pdf;
+            setTotalPages(pdf.numPages);
+            setCurrentPage(n => Math.max(1, Math.min(n, pdf.numPages)));
+            setPdfLoaded(true);
         }
+        loadPdf().catch(() => { if (!disposed) toast.error('Failed to load PDF'); });
+        return () => {
+            disposed = true;
+            pdfRef.current = null;
+            task?.destroy().catch(() => {});
+        };
+    }, [pdfUrl, token]);
 
-        loadPdf();
-    }, [pdfUrl]);
-
-    // Re-render on page/scale change
     useEffect(() => {
-        if (pdfRef.current) renderPage(currentPage);
-    }, [currentPage, scale, pdfLoaded]);
+        const canvas = canvasRef.current;
+        const pdf = pdfRef.current;
+        if (loading || !pdfLoaded || !pdf || !canvas) return;
+        let disposed = false;
+        let render;
+        setRendering(true);
+        pdf.getPage(currentPage).then(page => {
+            if (disposed) return;
+            const viewport = page.getViewport({ scale });
+            canvas.height = viewport.height;
+            canvas.width = viewport.width;
+            render = page.render({ canvasContext: canvas.getContext('2d'), viewport });
+            return render.promise;
+        }).catch(() => {
+            if (!disposed) toast.error('Could not render page');
+        }).finally(() => { if (!disposed) setRendering(false); });
+        return () => {
+            disposed = true;
+            render?.cancel();
+            canvas.width = canvas.height = 0;
+        };
+    }, [currentPage, scale, pdfLoaded, loading]);
 
-    // Auto-save progress
+    // Flush the last position even if the reader closes before the debounce fires.
+    useEffect(() => () => pendingSave.current?.(), []);
     useEffect(() => {
-        if (!token || !readerBookId || !totalPages) return;
-        clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = setTimeout(() => {
-            saveReadingProgress(token, readerBookId, currentPage, totalPages).catch(() => { });
-        }, 2000);
-        return () => clearTimeout(saveTimerRef.current);
-    }, [currentPage, totalPages]);
+        if (!token || !readerBookId || !totalPages || !pdfLoaded || loading) return;
+        pendingSave.current = () => {
+            pendingSave.current = null;
+            saveReadingProgress(token, readerBookId, currentPage, totalPages).catch(() => {});
+        };
+        const timer = setTimeout(pendingSave.current, 2000);
+        return () => clearTimeout(timer);
+    }, [token, readerBookId, currentPage, totalPages, pdfLoaded, loading]);
 
     function goPage(n) {
         const p = Math.max(1, Math.min(n, totalPages));
         setCurrentPage(p);
     }
 
-    async function handleSummary() {
+    async function handleSummary(refresh = false) {
         setSummaryLoading(true);
         setShowSummary(false);
         try {
-            const res = await generateBookSummary(token, readerBookId, currentPage, currentPage);
+            const res = await generateBookSummary(token, readerBookId, currentPage, currentPage, refresh === true);
             setSummary(res?.summary || res?.content || 'No summary available.');
             setSummaryPage(currentPage);
             setShowSummary(true);
@@ -178,7 +186,7 @@ export default function ReaderModal() {
         }
         document.addEventListener('keydown', h);
         return () => document.removeEventListener('keydown', h);
-    }, [currentPage, readerBookId]);
+    }, [currentPage, totalPages, readerBookId, closeReader]);
 
     if (!readerBookId) return null;
 
@@ -221,7 +229,7 @@ export default function ReaderModal() {
                         <div className="flex items-center gap-2 px-4 py-2.5 border-b border-brand-gold/20 shrink-0 bg-brand-panel/60">
                             <Cpu className="w-4 h-4 text-brand-gold shrink-0" />
                             <span className="text-xs font-semibold text-brand-gold flex-1">AI Summary — Page {summaryPage}</span>
-                            <button onClick={() => handleSummary()} disabled={summaryLoading} title="Refresh summary" className="text-muted hover:text-brand-gold transition text-xs px-1">↺</button>
+                            <button onClick={() => handleSummary(true)} disabled={summaryLoading} title="Refresh summary" className="text-muted hover:text-brand-gold transition text-xs px-1">↺</button>
                             <button onClick={() => setShowSummary(false)} className="ml-1 text-muted hover:text-brand-gold transition"><X className="w-3.5 h-3.5" /></button>
                         </div>
                         <div className="overflow-y-auto px-4 py-3 flex-1">

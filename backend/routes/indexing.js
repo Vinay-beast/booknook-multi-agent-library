@@ -4,13 +4,15 @@
 // ============================================
 
 const router = require('express').Router();
+const auth = require('../middleware/auth');
+const admin = require('../middleware/admin');
 const BookIndexingAgent = require('../services/bookIndexingAgent');
 
 // Initialize the indexing agent
 let indexingAgent;
 
 try {
-    indexingAgent = new BookIndexingAgent();
+    if (BookIndexingAgent.configured()) indexingAgent = new BookIndexingAgent();
 } catch (error) {
     console.error('Failed to initialize BookIndexingAgent:', error.message);
 }
@@ -19,7 +21,7 @@ try {
  * POST /api/indexing/run
  * Run the full indexing pipeline (processes all PDFs in blob storage)
  */
-router.post('/run', async (req, res) => {
+router.post('/run', auth, admin, async (req, res) => {
     try {
         if (!indexingAgent) {
             return res.status(500).json({
@@ -52,7 +54,7 @@ router.post('/run', async (req, res) => {
  * POST /api/indexing/book
  * Index a single book (for new uploads)
  */
-router.post('/book', async (req, res) => {
+router.post('/book', auth, admin, async (req, res) => {
     try {
         const { pdfUrl, bookName } = req.body;
 
@@ -70,6 +72,8 @@ router.post('/book', async (req, res) => {
             });
         }
 
+        const [books] = await require('../config/database').query('SELECT id FROM books WHERE content_url=?', [pdfUrl]);
+        if (!books.length) return res.status(404).json({ success: false, error: 'Upload this PDF to the catalog first' });
         const result = await indexingAgent.indexSingleBook(pdfUrl, bookName);
         res.json(result);
 

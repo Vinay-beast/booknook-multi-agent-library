@@ -1,3 +1,4 @@
+const trace = require('./log');
 // ============================================
 // BOOK INDEXING AGENT
 // Background service to index PDF books
@@ -10,6 +11,12 @@ const { DocumentAnalysisClient } = require('@azure/ai-form-recognizer');
 const pool = require('../config/database');
 
 class BookIndexingAgent {
+    static configured() {
+        const env = process.env;
+        return Boolean(env.AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT && env.AZURE_DOCUMENT_INTELLIGENCE_KEY &&
+            env.AZURE_SEARCH_ENDPOINT && env.AZURE_SEARCH_KEY && env.AZURE_STORAGE_CONNECTION_STRING);
+    }
+
     constructor() {
         // Azure Blob Storage
         this.blobServiceClient = BlobServiceClient.fromConnectionString(
@@ -46,14 +53,14 @@ class BookIndexingAgent {
             new AzureKeyCredential(this.searchKey)
         );
 
-        console.log('📚 Book Indexing Agent initialized');
+        trace('📚 Book Indexing Agent initialized');
     }
 
     // ========================================
     // AGENT 1: LIST AGENT - Lists all PDFs/Book files
     // ========================================
     async listPDFsFromBlob() {
-        console.log('\n🔍 LIST AGENT: Scanning Azure Blob Storage for book files...');
+        trace('\n🔍 LIST AGENT: Scanning Azure Blob Storage for book files...');
 
         const containerClient = this.blobServiceClient.getContainerClient(this.bookContainer);
         const pdfs = [];
@@ -78,14 +85,14 @@ class BookIndexingAgent {
                         lastModified: blob.properties.lastModified,
                         contentType: blob.properties.contentType
                     });
-                    console.log(`   📄 Found: ${blob.name} (${blob.properties.contentType || 'unknown type'})`);
+                    trace(`   📄 Found: ${blob.name} (${blob.properties.contentType || 'unknown type'})`);
                 }
             }
         } catch (error) {
             console.error('   ❌ Error listing PDFs:', error.message);
         }
 
-        console.log(`   ✅ Found ${pdfs.length} book files`);
+        trace(`   ✅ Found ${pdfs.length} book files`);
         return pdfs;
     }
 
@@ -125,22 +132,30 @@ class BookIndexingAgent {
     // AGENT 2: OCR AGENT - Extracts text from PDF
     // ========================================
     async extractTextFromPDF(pdfUrl, bookName) {
-        console.log(`\n🖼️ OCR AGENT: Extracting text from "${bookName}"...`);
-        console.log(`   📎 URL: ${pdfUrl.substring(0, 100)}...`);
+        trace(`\n🖼️ OCR AGENT: Extracting text from "${bookName}"...`);
 
         try {
+            // Text PDFs can be indexed even when cloud OCR is unavailable.
+            try {
+                const response = await fetch(pdfUrl, { signal: AbortSignal.timeout(20000) });
+                if (response.ok) {
+                    const pages = await require('./catalogIndex').extractPages(await response.arrayBuffer());
+                    if (pages.length) return pages;
+                }
+            } catch { /* Fall through to OCR for image-only or unsupported content. */ }
             // Start the analysis
-            console.log(`   ⏳ Starting Document Intelligence analysis...`);
+            trace(`   ⏳ Starting Document Intelligence analysis...`);
+            const abortSignal = AbortSignal.timeout(300000);
             const poller = await this.documentClient.beginAnalyzeDocumentFromUrl(
                 'prebuilt-read',
-                pdfUrl
+                pdfUrl, { abortSignal }
             );
 
-            console.log(`   ⏳ Waiting for OCR to complete (this may take a few minutes for large PDFs)...`);
+            trace(`   ⏳ Waiting for OCR to complete (this may take a few minutes for large PDFs)...`);
             // Wait for completion
-            const result = await poller.pollUntilDone();
+            const result = await poller.pollUntilDone({ abortSignal });
 
-            console.log(`   📄 Analysis complete. Found ${result.pages?.length || 0} pages.`);
+            trace(`   📄 Analysis complete. Found ${result.pages?.length || 0} pages.`);
 
             const pages = [];
             let pageNumber = 1;
@@ -163,7 +178,7 @@ class BookIndexingAgent {
                 pageNumber++;
             }
 
-            console.log(`   ✅ Extracted ${pages.length} pages with text from "${bookName}"`);
+            trace(`   ✅ Extracted ${pages.length} pages with text from "${bookName}"`);
             return pages;
 
         } catch (error) {
@@ -182,7 +197,7 @@ class BookIndexingAgent {
     // AGENT 3: CHUNK AGENT - Splits text into chunks
     // ========================================
     chunkText(pages, bookName, chunkSize = 400) {
-        console.log(`\n📦 CHUNK AGENT: Splitting "${bookName}" into searchable chunks...`);
+        trace(`\n📦 CHUNK AGENT: Splitting "${bookName}" into searchable chunks...`);
 
         const chunks = [];
         let chunkId = 1;
@@ -216,7 +231,7 @@ class BookIndexingAgent {
             }
         }
 
-        console.log(`   ✅ Created ${chunks.length} chunks from "${bookName}"`);
+        trace(`   ✅ Created ${chunks.length} chunks from "${bookName}"`);
         return chunks;
     }
 
@@ -238,7 +253,7 @@ class BookIndexingAgent {
                 const [rows] = await pool.query('SELECT title, author FROM books WHERE id = ?', [bookId]);
                 if (rows.length > 0) {
                     const book = rows[0];
-                    console.log(`   📚 Found in DB: "${book.title}" by ${book.author}`);
+                    trace(`   📚 Found in DB: "${book.title}" by ${book.author}`);
                     return `${book.title} by ${book.author}`;
                 }
             }
@@ -250,7 +265,7 @@ class BookIndexingAgent {
             );
             if (urlRows.length > 0) {
                 const book = urlRows[0];
-                console.log(`   📚 Found by URL: "${book.title}" by ${book.author}`);
+                trace(`   📚 Found by URL: "${book.title}" by ${book.author}`);
                 return `${book.title} by ${book.author}`;
             }
 
@@ -264,8 +279,8 @@ class BookIndexingAgent {
     // ========================================
     // AGENT 4: INDEX AGENT - Creates/updates search index
     // ========================================
-    async createSearchIndex() {
-        console.log('\n🗂️ INDEX AGENT: Creating Azure Cognitive Search index...');
+    async createSearchIndex(replace = true) {
+        trace('\n🗂️ INDEX AGENT: Creating Azure Cognitive Search index...');
 
         const indexSchema = {
             name: this.indexName,
@@ -281,17 +296,16 @@ class BookIndexingAgent {
         };
 
         try {
-            // Delete existing index if it exists
+            // Never remove the index during a single PDF upload.
             try {
-                await this.searchIndexClient.deleteIndex(this.indexName);
-                console.log('   🗑️ Deleted existing index');
+                if (replace) await this.searchIndexClient.deleteIndex(this.indexName);
             } catch (e) {
-                // Index doesn't exist, that's fine
+                if (e.statusCode !== 404) throw e;
             }
 
             // Create new index
             await this.searchIndexClient.createIndex(indexSchema);
-            console.log('   ✅ Search index created successfully');
+            trace('   ✅ Search index created successfully');
             return true;
 
         } catch (error) {
@@ -304,18 +318,21 @@ class BookIndexingAgent {
     // AGENT 4 (continued): Push chunks to index
     // ========================================
     async pushToSearchIndex(chunks) {
-        console.log(`\n📤 INDEX AGENT: Pushing ${chunks.length} chunks to Azure Search...`);
+        trace(`\n📤 INDEX AGENT: Pushing ${chunks.length} chunks to Azure Search...`);
 
         try {
             // Upload in batches of 100
             const batchSize = 100;
             for (let i = 0; i < chunks.length; i += batchSize) {
                 const batch = chunks.slice(i, i + batchSize);
-                await this.searchClient.uploadDocuments(batch);
-                console.log(`   📦 Uploaded batch ${Math.floor(i / batchSize) + 1}/${Math.ceil(chunks.length / batchSize)}`);
+                const { results } = await this.searchClient.uploadDocuments(batch);
+                if (results.length !== batch.length || results.some(item => !item.succeeded)) {
+                    throw new Error('Azure rejected one or more index documents');
+                }
+                trace(`   📦 Uploaded batch ${Math.floor(i / batchSize) + 1}/${Math.ceil(chunks.length / batchSize)}`);
             }
 
-            console.log(`   ✅ Successfully indexed ${chunks.length} chunks`);
+            trace(`   ✅ Successfully indexed ${chunks.length} chunks`);
             return true;
 
         } catch (error) {
@@ -327,10 +344,17 @@ class BookIndexingAgent {
     // ========================================
     // MAIN: Run full indexing pipeline
     // ========================================
-    async runIndexingPipeline() {
-        console.log('\n' + '═'.repeat(60));
-        console.log('🚀 BOOK INDEXING PIPELINE STARTED');
-        console.log('═'.repeat(60));
+    runIndexingPipeline() {
+        if (!this.activeRun) {
+            this.activeRun = this.rebuild().finally(() => { this.activeRun = null; });
+        }
+        return this.activeRun;
+    }
+
+    async rebuild() {
+        trace('\n' + '═'.repeat(60));
+        trace('🚀 BOOK INDEXING PIPELINE STARTED');
+        trace('═'.repeat(60));
 
         const startTime = Date.now();
         const results = {
@@ -341,16 +365,11 @@ class BookIndexingAgent {
         };
 
         try {
-            // Step 1: Create search index
-            const indexCreated = await this.createSearchIndex();
-            if (!indexCreated) {
-                throw new Error('Failed to create search index');
-            }
-
-            // Step 2: List all PDFs
-            const pdfs = await this.listPDFsFromBlob();
+            // Keep the working index intact until storage and OCR have succeeded.
+            const [catalog] = await pool.query("SELECT title, author, content_url FROM books WHERE content_type='pdf' AND content_url IS NOT NULL");
+            const pdfs = catalog.map(book => ({ name: book.title + ' by ' + book.author, url: book.content_url }));
             if (pdfs.length === 0) {
-                console.log('   ⚠️ No PDFs found in blob storage');
+                trace('   ⚠️ No PDFs found in blob storage');
                 results.success = true;
                 results.message = 'No PDFs found to index';
                 return results;
@@ -360,28 +379,16 @@ class BookIndexingAgent {
             const allChunks = [];
 
             for (const pdf of pdfs) {
-                // Try to get book name from database using bookId in filename
-                let bookName = await this.getBookNameFromFilename(pdf.name);
-                if (!bookName) {
-                    // Fallback: clean up filename
-                    bookName = pdf.name.replace('.pdf', '').replace(/[-_]/g, ' ').replace(/book \d+ content/i, '').trim();
-                    if (!bookName || bookName.match(/^\d+\s*[a-f0-9]+$/i)) {
-                        // If still looks like a random ID, use a generic name with timestamp
-                        bookName = `Book uploaded ${new Date(pdf.lastModified).toLocaleDateString()}`;
-                    }
-                }
-
-                console.log(`\n${'─'.repeat(50)}`);
-                console.log(`📖 Processing: ${bookName}`);
-                console.log(`   📁 File: ${pdf.name}`);
-                console.log('─'.repeat(50));
-
-                // Extract text using OCR
+                const bookName = pdf.name;
                 const pages = await this.extractTextFromPDF(pdf.url, bookName);
 
                 if (pages.length > 0) {
                     // Create chunks
                     const chunks = this.chunkText(pages, bookName);
+                    if (!chunks.length) {
+                        results.errors.push('No indexable chunks for ' + bookName);
+                        continue;
+                    }
                     allChunks.push(...chunks);
                     results.booksProcessed++;
                 } else {
@@ -389,12 +396,12 @@ class BookIndexingAgent {
                 }
             }
 
-            // Step 4: Push all chunks to index
-            if (allChunks.length > 0) {
-                await this.pushToSearchIndex(allChunks);
-                results.chunksCreated = allChunks.length;
+            if (results.errors.length || !allChunks.length) {
+                throw new Error('Incomplete extraction. Existing search index retained.');
             }
-
+            if (!await this.createSearchIndex()) throw new Error('Failed to create search index');
+            if (!await this.pushToSearchIndex(allChunks)) throw new Error('Index upload failed');
+            results.chunksCreated = allChunks.length;
             results.success = true;
 
         } catch (error) {
@@ -404,15 +411,15 @@ class BookIndexingAgent {
 
         const endTime = Date.now();
 
-        console.log('\n' + '═'.repeat(60));
-        console.log('✅ INDEXING PIPELINE COMPLETE');
-        console.log(`   ⏱️ Total time: ${Math.round((endTime - startTime) / 1000)}s`);
-        console.log(`   📚 Books processed: ${results.booksProcessed}`);
-        console.log(`   📦 Chunks created: ${results.chunksCreated}`);
+        trace('\n' + '═'.repeat(60));
+        trace('✅ INDEXING PIPELINE COMPLETE');
+        trace(`   ⏱️ Total time: ${Math.round((endTime - startTime) / 1000)}s`);
+        trace(`   📚 Books processed: ${results.booksProcessed}`);
+        trace(`   📦 Chunks created: ${results.chunksCreated}`);
         if (results.errors.length > 0) {
-            console.log(`   ⚠️ Errors: ${results.errors.length}`);
+            trace(`   ⚠️ Errors: ${results.errors.length}`);
         }
-        console.log('═'.repeat(60) + '\n');
+        trace('═'.repeat(60) + '\n');
 
         return results;
     }
@@ -421,7 +428,7 @@ class BookIndexingAgent {
     // INDEX SINGLE BOOK (for new uploads)
     // ========================================
     async indexSingleBook(pdfUrl, bookName) {
-        console.log(`\n📖 Indexing single book: ${bookName}`);
+        trace(`\n📖 Indexing single book: ${bookName}`);
 
         try {
             // Extract text
@@ -435,7 +442,9 @@ class BookIndexingAgent {
             const chunks = this.chunkText(pages, bookName);
 
             // Push to index
-            await this.pushToSearchIndex(chunks);
+            if (!chunks.length || !await this.pushToSearchIndex(chunks)) {
+                return { success: false, error: 'No chunks indexed or upload failed' };
+            }
 
             return {
                 success: true,

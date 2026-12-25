@@ -1,3 +1,5 @@
+const trace = require('../services/log');
+const { pipeline } = require('node:stream/promises');
 // Secure PDF reader endpoint that prevents downloads
 const express = require('express');
 const router = express.Router();
@@ -7,7 +9,7 @@ const fetch = require('node-fetch');
 
 // ✅ Helper function to check book access (purchase, rent, or gift)
 async function checkBookAccess(bookId, userId) {
-    console.log(`🔍 checkBookAccess: bookId=${bookId}, userId=${userId}`);
+    trace(`🔍 checkBookAccess: bookId=${bookId}, userId=${userId}`);
 
     // Check orders (buy/rent)
     const [orders] = await pool.query(`
@@ -30,22 +32,22 @@ async function checkBookAccess(bookId, userId) {
         LIMIT 1
     `, [bookId, userId]);
 
-    console.log(`📊 Access check results: ${orders.length} orders, ${gifts.length} gifts found`);
+    trace(`📊 Access check results: ${orders.length} orders, ${gifts.length} gifts found`);
 
     if (gifts.length > 0) {
-        console.log(`🎁 Gift found:`, gifts[0]);
+        trace(`🎁 Gift found:`, gifts[0]);
     }
     if (orders.length > 0) {
-        console.log(`📦 Order found:`, orders[0]);
+        trace(`📦 Order found:`, orders[0]);
     }
 
     // Return order if exists, otherwise gift, otherwise null
     const result = orders.length > 0 ? orders[0] : (gifts.length > 0 ? gifts[0] : null);
 
     if (!result) {
-        console.log(`❌ No access found for userId=${userId}, bookId=${bookId}`);
+        trace(`❌ No access found for userId=${userId}, bookId=${bookId}`);
     } else {
-        console.log(`✅ Access granted via ${orders.length > 0 ? 'ORDER' : 'GIFT'}`);
+        trace(`✅ Access granted via ${orders.length > 0 ? 'ORDER' : 'GIFT'}`);
     }
 
     return result;
@@ -77,14 +79,14 @@ router.get('/:bookId', async (req, res) => {
         }
 
         // ✅ Check if user has access (purchase, rent, or gift)
-        console.log(`Secure PDF access requested: bookId=${bookId}, userId=${userId}`);
+        trace(`Secure PDF access requested: bookId=${bookId}, userId=${userId}`);
         const order = await checkBookAccess(bookId, userId);
 
         if (!order) {
             return res.status(403).json({ message: 'You do not have access to this book' });
         }
 
-        console.log(`Access granted: content_url=${order.content_url ? 'exists' : 'missing'}, mode=${order.mode}`);
+        trace(`Access granted: content_url=${order.content_url ? 'exists' : 'missing'}, mode=${order.mode}`);
 
         // Check rental expiry
         if (order.mode === 'rent' && order.rental_end) {
@@ -96,7 +98,7 @@ router.get('/:bookId', async (req, res) => {
         }
 
         if (!order.content_url) {
-            console.log(`No content URL found for book ${bookId}`);
+            trace(`No content URL found for book ${bookId}`);
             // Return a simple PDF message instead of error
             const pdfContent = `%PDF-1.4
 1 0 obj
@@ -147,13 +149,16 @@ startxref
             return res.send(Buffer.from(pdfContent));
         }
 
-        console.log(`Fetching PDF from: ${order.content_url}`);
         // Fetch the PDF from Azure
-        const response = await fetch(order.content_url);
-        console.log(`Azure response status: ${response.status} ${response.statusText}`);
+        const controller = new AbortController();
+        res.once('close', () => controller.abort());
+        const response = await fetch(order.content_url, {
+            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(120000)])
+        });
+        trace(`Azure response status: ${response.status} ${response.statusText}`);
 
         if (!response.ok) {
-            console.log(`Failed to fetch PDF from Azure: ${response.status} ${response.statusText}`);
+            trace(`Failed to fetch PDF from Azure: ${response.status} ${response.statusText}`);
             return res.status(404).json({ message: 'Book content not found on server' });
         }
 
@@ -168,17 +173,12 @@ startxref
         });
 
         // Stream the PDF with error handling
-        console.log('Starting PDF stream...');
-        response.body.pipe(res).on('error', (err) => {
-            console.error('PDF stream error:', err);
-            if (!res.headersSent) {
-                res.status(500).json({ message: 'Error streaming book content' });
-            }
-        });
+        trace('Starting PDF stream...');
+        await pipeline(response.body, res);
 
     } catch (error) {
         console.error('Error serving secure PDF:', error);
-        if (!res.headersSent) {
+        if (!res.headersSent && !res.destroyed) {
             res.status(500).json({ message: 'Failed to load book content' });
         }
     }
@@ -210,14 +210,14 @@ router.get('/pdf/:bookId', async (req, res) => {
         }
 
         // ✅ Check if user has access (purchase, rent, or gift)
-        console.log(`Secure PDF access requested (legacy): bookId=${bookId}, userId=${userId}`);
+        trace(`Secure PDF access requested (legacy): bookId=${bookId}, userId=${userId}`);
         const order = await checkBookAccess(bookId, userId);
 
         if (!order) {
             return res.status(403).json({ message: 'You do not have access to this book' });
         }
 
-        console.log(`Access granted (legacy): content_url=${order.content_url ? 'exists' : 'missing'}, mode=${order.mode}`);
+        trace(`Access granted (legacy): content_url=${order.content_url ? 'exists' : 'missing'}, mode=${order.mode}`);
 
         // Check rental expiry
         if (order.mode === 'rent' && order.rental_end) {
@@ -229,7 +229,7 @@ router.get('/pdf/:bookId', async (req, res) => {
         }
 
         if (!order.content_url) {
-            console.log(`No content URL found for book ${bookId}`);
+            trace(`No content URL found for book ${bookId}`);
             // For testing, return a simple PDF message instead of error
             const pdfContent = `%PDF-1.4
 1 0 obj
@@ -278,13 +278,16 @@ startxref
             return res.send(Buffer.from(pdfContent));
         }
 
-        console.log(`Fetching PDF from: ${order.content_url}`);
         // Fetch the PDF from Azure
-        const response = await fetch(order.content_url);
-        console.log(`Azure response status: ${response.status} ${response.statusText}`);
+        const controller = new AbortController();
+        res.once('close', () => controller.abort());
+        const response = await fetch(order.content_url, {
+            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(120000)])
+        });
+        trace(`Azure response status: ${response.status} ${response.statusText}`);
 
         if (!response.ok) {
-            console.log(`Failed to fetch PDF from Azure: ${response.status} ${response.statusText}`);
+            trace(`Failed to fetch PDF from Azure: ${response.status} ${response.statusText}`);
             return res.status(404).json({ message: 'Book content not found on server' });
         }
 
@@ -301,17 +304,12 @@ startxref
         });
 
         // Stream the PDF with error handling
-        console.log('Starting PDF stream...');
-        response.body.pipe(res).on('error', (err) => {
-            console.error('PDF stream error:', err);
-            if (!res.headersSent) {
-                res.status(500).json({ message: 'Error streaming book content' });
-            }
-        });
+        trace('Starting PDF stream...');
+        await pipeline(response.body, res);
 
     } catch (error) {
         console.error('Error serving secure PDF:', error);
-        if (!res.headersSent) {
+        if (!res.headersSent && !res.destroyed) {
             res.status(500).json({ message: 'Failed to load book content' });
         }
     }

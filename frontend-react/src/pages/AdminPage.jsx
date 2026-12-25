@@ -1,17 +1,21 @@
+import ServiceHealth from '../components/admin/ServiceHealth';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-    LayoutDashboard, Package, Users, BookOpen, BarChart2, AlertTriangle,
-    Search, Plus, Edit2, Trash2, Upload, RefreshCw, X, Check, Globe, LogOut, TrendingUp, ChevronDown
+    LayoutDashboard, Package, Users, BookOpen,
+    Search, Plus, Edit2, Trash2, RefreshCw, Check, Globe, LogOut
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import useStore from '../store/useStore';
 import {
-    getAdminOrders, getAdminUsers, getAdminStats, getBooks, createBookAdmin,
-    updateBookAdmin, deleteBookAdmin, searchGoogleBooks, importGoogleBook, bulkImportGoogleBooks,
-    uploadBookCover, uploadBookContent, uploadBookSample, updateOrderStatus, deleteUnpaidOrders
+    getAdminOrders, getAdminUsers, getAdminStats, getBooks,
+    deleteBookAdmin, searchGoogleBooks, importGoogleBook, bulkImportGoogleBooks,
+    deleteUnpaidOrders
 } from '../lib/api';
-import { money, formatDate, debounce } from '../lib/utils';
+import { money, formatDate } from '../lib/utils';
+
+import { StatCard, RevenueChart, RevenueDailyChart, PaymentStatusDonut, TopBooksChart, LowStockPanel } from '../components/admin/Charts';
+import StatusBadgeDropdown from '../components/admin/StatusBadgeDropdown';
 
 const TABS = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -21,352 +25,13 @@ const TABS = [
     { id: 'google', label: 'Import Books', icon: Globe },
 ];
 
-// ---------- Mini stats card ----------
-function StatCard({ label, value, sub, accent }) {
-    return (
-        <div className="card p-5">
-            <p className="text-muted text-sm">{label}</p>
-            <p className="text-3xl font-bold mt-1" style={{ color: accent || '#1a1208' }}>{value}</p>
-            {sub && <p className="text-xs text-brand-gold mt-1">{sub}</p>}
-        </div>
-    );
-}
-
-// ---------- Revenue bar chart (SVG-free, CSS bars) ----------
-function RevenueChart({ orders }) {
-    const STATUS_COLORS = { Pending: '#a07830', Delivered: '#22c55e', Cancelled: '#ef4444', Active: '#3b82f6', Completed: '#8b5cf6' };
-    const statuses = Object.keys(STATUS_COLORS);
-    const data = statuses.map(s => ({
-        label: s,
-        value: orders.filter(o => (o.status || 'Pending') === s).reduce((sum, o) => sum + Number(o.total_amount || o.total || 0), 0),
-        color: STATUS_COLORS[s],
-    })).filter(d => d.value > 0);
-    if (data.length === 0) return null;
-    const max = Math.max(...data.map(d => d.value), 1);
-    return (
-        <div className="card p-5">
-            <h3 className="text-sm font-semibold uppercase tracking-wider mb-4" style={{ color: '#7a6550' }}>Revenue by Status</h3>
-            <div className="flex items-end gap-3 h-28">
-                {data.map(d => (
-                    <div key={d.label} className="flex-1 flex flex-col items-center gap-1 min-w-0">
-                        <span className="text-xs text-muted text-center leading-tight" style={{ fontSize: '10px' }}>{money(d.value)}</span>
-                        <div className="w-full rounded-t-md transition-all" style={{ height: `${Math.max((d.value / max) * 80, 4)}px`, backgroundColor: d.color }} />
-                        <span className="text-center text-muted truncate w-full" style={{ fontSize: '9px' }}>{d.label}</span>
-                    </div>
-                ))}
-            </div>
-        </div>
-    );
-}
-
-// ---------- Order status distribution ----------
-function OrderStatusChart({ orders }) {
-    const STATUS_COLORS = { Pending: '#a07830', Delivered: '#22c55e', Cancelled: '#ef4444', Active: '#3b82f6', Completed: '#8b5cf6' };
-    const data = Object.entries(STATUS_COLORS).map(([label, color]) => ({
-        label, color, count: orders.filter(o => (o.status || 'Pending') === label).length,
-    })).filter(d => d.count > 0);
-    if (data.length === 0) return null;
-    const total = data.reduce((s, d) => s + d.count, 0);
-    return (
-        <div className="card p-5">
-            <h3 className="text-sm font-semibold uppercase tracking-wider mb-4" style={{ color: '#7a6550' }}>Order Distribution</h3>
-            <div className="space-y-2.5">
-                {data.map(d => (
-                    <div key={d.label} className="flex items-center gap-2">
-                        <span className="text-xs text-muted" style={{ width: 68, textAlign: 'right' }}>{d.label}</span>
-                        <div className="flex-1 h-2.5 rounded-full overflow-hidden" style={{ background: 'rgba(0,0,0,0.15)' }}>
-                            <div className="h-full rounded-full transition-all" style={{ width: `${(d.count / total) * 100}%`, backgroundColor: d.color }} />
-                        </div>
-                        <span className="text-xs font-semibold" style={{ width: 24, textAlign: 'right', color: '#1a1208' }}>{d.count}</span>
-                    </div>
-                ))}
-            </div>
-        </div>
-    );
-}
-
-// ---------- Revenue 7-day line chart ----------
-function RevenueDailyChart({ data }) {
-    const days = [];
-    for (let i = 6; i >= 0; i--) {
-        const d = new Date(); d.setDate(d.getDate() - i);
-        const key = d.toISOString().slice(0, 10);
-        const label = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getDay()];
-        const found = data?.find(r => r.day?.slice(0, 10) === key);
-        days.push({ label, rev: found ? Number(found.revenue) : 0 });
-    }
-    const W = 280, H = 70, padX = 10, padY = 8;
-    const maxRev = Math.max(...days.map(d => d.rev), 1);
-    const pts = days.map((d, i) => [
-        padX + (i / 6) * (W - 2 * padX),
-        H - padY - (d.rev / maxRev) * (H - 2 * padY),
-    ]);
-    const polyline = pts.map(([x, y]) => `${x},${y}`).join(' ');
-    const area = `M ${pts[0][0]},${H - padY} ${pts.map(([x, y]) => `L ${x},${y}`).join(' ')} L ${pts[6][0]},${H - padY} Z`;
-    const hasData = days.some(d => d.rev > 0);
-    return (
-        <div className="card p-5">
-            <h3 className="text-sm font-semibold uppercase tracking-wider mb-3" style={{ color: '#7a6550' }}>Revenue — Last 7 Days</h3>
-            {!hasData ? (
-                <p className="text-xs text-muted py-6 text-center">No completed orders in last 7 days</p>
-            ) : (
-                <svg width="100%" viewBox={`0 0 ${W} ${H + 18}`} style={{ overflow: 'visible' }}>
-                    <defs>
-                        <linearGradient id="rev-grad" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="0%" stopColor="#a07830" stopOpacity="0.28" />
-                            <stop offset="100%" stopColor="#a07830" stopOpacity="0.02" />
-                        </linearGradient>
-                    </defs>
-                    <path d={area} fill="url(#rev-grad)" />
-                    <polyline points={polyline} fill="none" stroke="#a07830" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
-                    {pts.map(([x, y], i) => days[i].rev > 0 && (
-                        <g key={i}>
-                            <circle cx={x} cy={y} r="3.5" fill="#a07830" stroke="white" strokeWidth="1.5" />
-                            <text x={x} y={y - 7} textAnchor="middle" fontSize="7" fill="#a07830" fontWeight="600">
-                                {days[i].rev >= 1000 ? `₹${(days[i].rev / 1000).toFixed(1)}k` : `₹${Math.round(days[i].rev)}`}
-                            </text>
-                        </g>
-                    ))}
-                    {days.map((d, i) => (
-                        <text key={i} x={pts[i][0]} y={H + 14} textAnchor="middle" fontSize="8.5" fill="rgba(42,31,20,0.50)">{d.label}</text>
-                    ))}
-                </svg>
-            )}
-        </div>
-    );
-}
-
-// ---------- Payment status donut ----------
-function PaymentStatusDonut({ data }) {
-    if (!data || data.length === 0) return null;
-    const total = data.reduce((s, d) => s + Number(d.count), 0);
-    if (total === 0) return null;
-    const r = 38, cx = 55, cy = 55;
-    const C = 2 * Math.PI * r;
-    const COLORS = { completed: '#22c55e', failed: '#ef4444', pending: '#a07830', unknown: '#6b7280' };
-    let cumDeg = -90;
-    return (
-        <div className="card p-5">
-            <h3 className="text-sm font-semibold uppercase tracking-wider mb-4" style={{ color: '#7a6550' }}>Orders by Payment Status</h3>
-            <div className="flex items-center gap-6">
-                <svg width="110" height="110" className="shrink-0">
-                    {data.map((d, i) => {
-                        const frac = Number(d.count) / total;
-                        const startDeg = cumDeg;
-                        cumDeg += frac * 360;
-                        return (
-                            <g key={i} transform={`rotate(${startDeg}, ${cx}, ${cy})`}>
-                                <circle cx={cx} cy={cy} r={r} fill="none"
-                                    stroke={COLORS[d.status] || '#6b7280'}
-                                    strokeWidth="18"
-                                    strokeDasharray={`${frac * C} ${C}`} />
-                            </g>
-                        );
-                    })}
-                    <text x={cx} y={cy - 5} textAnchor="middle" fontSize="16" fontWeight="bold" fill="#1a1208">{total}</text>
-                    <text x={cx} y={cy + 9} textAnchor="middle" fontSize="8" fill="rgba(42,31,20,0.50)">orders</text>
-                </svg>
-                <div className="space-y-1.5 flex-1 min-w-0">
-                    {data.map((d, i) => (
-                        <div key={i} className="flex items-center gap-2 text-xs">
-                            <div className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: COLORS[d.status] || '#6b7280' }} />
-                            <span className="capitalize flex-1 truncate" style={{ color: '#5c4a30' }}>{d.status || 'unknown'}</span>
-                            <span className="font-semibold" style={{ color: '#1a1208' }}>{d.count}</span>
-                        </div>
-                    ))}
-                </div>
-            </div>
-        </div>
-    );
-}
-
-// ---------- Top 5 best-selling books ----------
-function TopBooksChart({ data }) {
-    if (!data || data.length === 0) return null;
-    const max = Math.max(...data.map(d => Number(d.total_sold)), 1);
-    return (
-        <div className="card p-5">
-            <h3 className="text-sm font-semibold uppercase tracking-wider mb-4" style={{ color: '#7a6550' }}>Top 5 Best-Selling Books</h3>
-            <div className="space-y-3">
-                {data.map((d, i) => (
-                    <div key={i} className="flex items-center gap-3">
-                        <span className="text-xs font-bold w-4 shrink-0" style={{ color: '#a07830' }}>#{i + 1}</span>
-                        <div className="flex-1 min-w-0">
-                            <p className="text-xs truncate mb-1" style={{ color: '#1a1208' }}>{d.title}</p>
-                            <div className="h-1.5 rounded-full overflow-hidden" style={{ background: 'rgba(0,0,0,0.25)' }}>
-                                <div className="h-full rounded-full" style={{ width: `${(Number(d.total_sold) / max) * 100}%`, background: 'linear-gradient(90deg, #a07830, #b85c4a)' }} />
-                            </div>
-                        </div>
-                        <span className="text-xs font-semibold shrink-0" style={{ color: '#a07830' }}>{d.total_sold} sold</span>
-                    </div>
-                ))}
-            </div>
-        </div>
-    );
-}
-
-// ---------- Low stock alerts ----------
-function LowStockPanel({ data }) {
-    if (!data || data.length === 0) return null;
-    return (
-        <div>
-            <h3 className="text-xs font-semibold uppercase tracking-wider mb-3 flex items-center gap-1.5" style={{ color: '#ef4444' }}>
-                <AlertTriangle className="w-3.5 h-3.5" /> Low Stock Alerts ({data.length})
-            </h3>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {data.map(b => (
-                    <div key={b.id} className="card p-3 flex items-center gap-3"
-                        style={{ borderColor: b.stock === 0 ? 'rgba(239,68,68,0.35)' : 'rgba(234,179,8,0.30)' }}>
-                        <div className="flex-1 min-w-0">
-                            <p className="text-sm truncate" style={{ color: '#1a1208' }}>{b.title}</p>
-                            <p className="text-xs text-muted truncate">{b.author}</p>
-                        </div>
-                        <span className="text-sm font-bold px-2 py-0.5 rounded-lg shrink-0"
-                            style={{ color: b.stock === 0 ? '#ef4444' : '#ca8a04', background: b.stock === 0 ? 'rgba(239,68,68,0.12)' : 'rgba(234,179,8,0.12)' }}>
-                            {b.stock === 0 ? 'Out' : `${b.stock} left`}
-                        </span>
-                    </div>
-                ))}
-            </div>
-        </div>
-    );
-}
-
-// ---------- Inline status dropdown ----------
-const STATUS_STYLES = {
-    Pending: { color: '#92580a', background: 'rgba(254,243,199,0.9)', borderColor: 'rgba(217,119,6,0.35)' },
-    Delivered: { color: '#15803d', background: 'rgba(220,252,231,0.9)', borderColor: 'rgba(22,163,74,0.35)' },
-    Cancelled: { color: '#b91c1c', background: 'rgba(254,226,226,0.9)', borderColor: 'rgba(239,68,68,0.35)' },
-    Active: { color: '#1d4ed8', background: 'rgba(219,234,254,0.9)', borderColor: 'rgba(59,130,246,0.35)' },
-    Completed: { color: '#7e22ce', background: 'rgba(237,233,254,0.9)', borderColor: 'rgba(139,92,246,0.35)' },
-};
-function StatusBadgeDropdown({ orderId, currentStatus, token, onUpdated }) {
-    const [open, setOpen] = useState(false);
-    const [loading, setLoading] = useState(false);
-    const statuses = Object.keys(STATUS_STYLES);
-    const badge = STATUS_STYLES[currentStatus] || { color: '#5c4a30', background: 'rgba(0,0,0,0.06)', borderColor: 'rgba(0,0,0,0.15)' };
-    async function pick(s) {
-        if (s === currentStatus) { setOpen(false); return; }
-        setLoading(true); setOpen(false);
-        try {
-            await updateOrderStatus(token, orderId, s);
-            onUpdated(orderId, s);
-            toast.success(`Order #${orderId} → ${s}`);
-        } catch (e) { toast.error(e.message || 'Update failed'); }
-        finally { setLoading(false); }
-    }
-    return (
-        <div className="relative">
-            <button disabled={loading} onClick={() => setOpen(o => !o)}
-                className="flex items-center gap-1 text-xs px-2.5 py-1 rounded-lg border font-medium transition"
-                style={{ color: badge.color, background: badge.background, borderColor: badge.borderColor, minWidth: '96px', justifyContent: 'space-between' }}>
-                {loading ? <span className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin inline-block" /> : currentStatus}
-                <ChevronDown className="w-3 h-3 opacity-60" />
-            </button>
-            {open && (
-                <div className="absolute right-0 top-8 z-20 rounded-xl shadow-lg min-w-[130px] py-1 overflow-hidden" style={{ background: '#fff', border: '1px solid rgba(0,0,0,0.12)' }}>
-                    {statuses.map(s => {
-                        const st = STATUS_STYLES[s];
-                        return (
-                            <button key={s} onClick={() => pick(s)}
-                                className="w-full text-left px-3 py-1.5 text-xs transition"
-                                style={{ color: s === currentStatus ? st.color : '#2a1f14', fontWeight: s === currentStatus ? 600 : 400, background: s === currentStatus ? st.background : 'transparent' }}
-                                onMouseEnter={e => { if (s !== currentStatus) e.currentTarget.style.background = 'rgba(0,0,0,0.04)'; }}
-                                onMouseLeave={e => { if (s !== currentStatus) e.currentTarget.style.background = 'transparent'; }}>
-                                {s}
-                            </button>
-                        );
-                    })}
-                </div>
-            )}
-        </div>
-    );
-}
-
-// ---------- Book form modal ----------
-function BookFormModal({ book, onClose, onSave }) {
-    const { token } = useStore();
-    const [form, setForm] = useState({
-        title: book?.title || '', author: book?.author || '', price: book?.price || '',
-        stock: book?.stock || '', description: book?.description || '', image_url: book?.image_url || ''
-    });
-    const [coverFile, setCoverFile] = useState(null);
-    const [pdfFile, setPdfFile] = useState(null);
-    const [loading, setLoading] = useState(false);
-    const set = k => e => setForm(f => ({ ...f, [k]: e.target.value }));
-
-    async function handleSubmit(e) {
-        e.preventDefault();
-        if (!form.title || !form.author || !form.price) { toast.error('Title, author, price required'); return; }
-        setLoading(true);
-        try {
-            const payload = { ...form, price: Number(form.price), stock: Number(form.stock) || 0 };
-            const saved = book?.id ? await updateBookAdmin(token, book.id, payload) : await createBookAdmin(token, payload);
-            const bookId = saved?.id || saved?.book_id || book?.id;
-            if (coverFile && bookId) {
-                await uploadBookCover(token, bookId, coverFile).catch(() => { });
-            }
-            if (pdfFile && bookId) {
-                await uploadBookContent(token, bookId, pdfFile).catch(() => { });
-            }
-            toast.success(book?.id ? 'Book updated' : 'Book created');
-            onSave?.();
-            onClose();
-        } catch (e) { toast.error(e.message || 'Failed'); }
-        finally { setLoading(false); }
-    }
-
-    return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-            <div className="absolute inset-0 bg-black/70 backdrop-blur-sm" onClick={onClose} />
-            <div className="relative w-full max-w-lg bg-brand-panel rounded-2xl p-6 shadow-2xl overflow-y-auto max-h-[90vh]">
-                <button onClick={onClose} className="absolute top-4 right-4 text-white/40 hover:text-white transition"><X className="w-5 h-5" /></button>
-                <h2 className="text-lg font-bold text-white mb-5">{book?.id ? 'Edit Book' : 'Add Book'}</h2>
-                <form onSubmit={handleSubmit} className="space-y-3">
-                    {[
-                        { k: 'title', label: 'Title', required: true },
-                        { k: 'author', label: 'Author', required: true },
-                        { k: 'price', label: 'Price (₹)', type: 'number', required: true },
-                        { k: 'stock', label: 'Stock', type: 'number' },
-                        { k: 'image_url', label: 'Cover Image URL' },
-                    ].map(({ k, label, type = 'text', required }) => (
-                        <div key={k}>
-                            <label className="block text-xs text-muted mb-1">{label}</label>
-                            <input type={type} value={form[k]} onChange={set(k)} required={required}
-                                className="w-full bg-brand-dark border border-white/10 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-brand-gold/60"
-                            />
-                        </div>
-                    ))}
-                    <div>
-                        <label className="block text-xs text-muted mb-1">Description</label>
-                        <textarea value={form.description} onChange={set('description')} rows={3}
-                            className="w-full bg-brand-dark border border-white/10 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-brand-gold/60 resize-none"
-                        />
-                    </div>
-                    <div>
-                        <label className="block text-xs text-muted mb-1">Upload Cover Image</label>
-                        <input type="file" accept="image/*" onChange={e => setCoverFile(e.target.files?.[0])}
-                            className="text-xs text-muted file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:bg-brand-gold/20 file:text-brand-gold cursor-pointer"
-                        />
-                    </div>
-                    <div>
-                        <label className="block text-xs text-muted mb-1">Upload PDF (Book Content)</label>
-                        <input type="file" accept="application/pdf" onChange={e => setPdfFile(e.target.files?.[0])}
-                            className="text-xs text-muted file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:bg-brand-gold/20 file:text-brand-gold cursor-pointer"
-                        />
-                    </div>
-                    <button type="submit" disabled={loading} className="btn-primary w-full mt-2">
-                        {loading ? 'Saving…' : book?.id ? 'Update Book' : 'Create Book'}
-                    </button>
-                </form>
-            </div>
-        </div>
-    );
-}
+const BookFormModal = React.lazy(() => import('../components/admin/BookFormModal'));
 
 export default function AdminPage() {
     const navigate = useNavigate();
-    const { token, user, logout } = useStore();
+    const token = useStore(s => s.token);
+    const user = useStore(s => s.user);
+    const logout = useStore(s => s.logout);
     const [tab, setTab] = useState('dashboard');
     const [orders, setOrders] = useState([]);
     const [users, setUsers] = useState([]);
@@ -384,18 +49,27 @@ export default function AdminPage() {
     const [userSearch, setUserSearch] = useState('');
     const [stats, setStats] = useState(null);
 
-    const loadData = useCallback(async (t = tab) => {
+    const latest = useRef(0);
+    const loadData = useCallback(async t => {
+        if (!token) return;
+        const id = ++latest.current;
         setLoading(true);
-        try {
-            if (t === 'dashboard' || t === 'orders') { const o = await getAdminOrders(token); setOrders(Array.isArray(o) ? o : (o?.orders || [])); }
-            if (t === 'dashboard' || t === 'users') { const u = await getAdminUsers(token); setUsers(Array.isArray(u) ? u : (u?.users || [])); }
-            if (t === 'books' || t === 'dashboard') { const b = await getBooks(1, 200); setBooks(b?.books || []); }
-            if (t === 'dashboard') { try { const s = await getAdminStats(token); setStats(s); } catch { } }
-        } catch (e) { toast.error(e.message || 'Load failed'); }
-        finally { setLoading(false); }
-    }, [token, tab]);
+        const tasks = [];
+        const load = (promise, apply) => tasks.push(promise.then(data => {
+            if (id === latest.current) apply(data);
+        }));
+        if (t === 'dashboard' || t === 'orders') load(getAdminOrders(token), o => setOrders(o?.orders || o || []));
+        if (t === 'dashboard' || t === 'users') load(getAdminUsers(token), u => setUsers(u?.users || u || []));
+        if (['books', 'dashboard', 'google'].includes(t)) load(getBooks(1, 200, undefined, true), b => setBooks(b.books));
+        if (t === 'dashboard') load(getAdminStats(token), setStats);
+        const results = await Promise.allSettled(tasks);
+        if (latest.current !== id) return;
+        const failed = results.find(result => result.status === 'rejected');
+        if (failed) toast.error(failed.reason?.message || 'Load failed');
+        setLoading(false);
+    }, [token]);
 
-    useEffect(() => { loadData(tab); }, [tab]);
+    useEffect(() => { loadData(tab); }, [tab, loadData]);
 
     async function handleDeleteBook(id) {
         if (!confirm('Delete this book?')) return;
@@ -403,17 +77,25 @@ export default function AdminPage() {
         catch (e) { toast.error(e.message || 'Failed'); }
     }
 
-    const debouncedGoogleSearch = useCallback(debounce(async (q) => {
-        if (!q.trim()) { setGoogleResults([]); return; }
-        setGoogleLoading(true);
-        try {
-            const res = await searchGoogleBooks(token, q.trim(), 20);
-            setGoogleResults(res?.books || res?.items || []);
-        } catch (e) { toast.error(e.message || 'Failed to search Google Books'); setGoogleResults([]); }
-        finally { setGoogleLoading(false); }
-    }, 500), [token]);
-
-    useEffect(() => { debouncedGoogleSearch(googleQuery); }, [googleQuery]);
+    useEffect(() => {
+        if (tab !== 'google' || !googleQuery.trim()) {
+            setGoogleResults([]);
+            setGoogleLoading(false);
+            return;
+        }
+        const controller = new AbortController();
+        const { signal } = controller;
+        const timer = setTimeout(async () => {
+            setGoogleLoading(true);
+            try {
+                const res = await searchGoogleBooks(token, googleQuery.trim(), 20, signal);
+                if (!signal.aborted) setGoogleResults(res?.books || res?.items || []);
+            } catch (e) {
+                if (!signal.aborted) { toast.error(e.message || 'Search failed'); setGoogleResults([]); }
+            } finally { if (!signal.aborted) setGoogleLoading(false); }
+        }, 500);
+        return () => { clearTimeout(timer); controller.abort(); };
+    }, [googleQuery, token, tab]);
 
     async function handleImportBook(b) {
         const payload = {
@@ -425,10 +107,12 @@ export default function AdminPage() {
         catch (e) { toast.error(e.message || 'Import failed'); }
     }
 
+    const importedIds = React.useMemo(() => new Set(books.map(b => b.google_books_id)), [books]);
+
     async function handleImportAll() {
         const toImport = googleResults.filter(b => {
             const gid = b.googleBooksId || b.volumeInfo?.id;
-            return !gid || !books.some(x => x.google_books_id === gid);
+            return !gid || !importedIds.has(gid);
         });
         if (toImport.length === 0) { toast.error('All books are already in catalog'); return; }
         setImportingAll(true);
@@ -485,17 +169,17 @@ export default function AdminPage() {
     const paymentSuccessRate = paymentTotal ? `${Math.round(paymentDone / paymentTotal * 100)}%` : '–';
 
     // Filtered orders & users for tabs
-    const filteredOrders = orders.filter(o => {
+    const filteredOrders = React.useMemo(() => orders.filter(o => {
         const matchSearch = !orderSearch || (o.id + '').includes(orderSearch) || (o.user_name || o.email || '').toLowerCase().includes(orderSearch.toLowerCase());
         let matchStatus = false;
         if (orderStatusFilter === 'all') matchStatus = true;
         else if (orderStatusFilter === 'paid') matchStatus = !o.payment_status || o.payment_status === 'completed';
         else matchStatus = (o.status || '').toLowerCase() === orderStatusFilter.toLowerCase();
         return matchSearch && matchStatus;
-    });
-    const filteredUsers = users.filter(u => {
+    }), [orders, orderSearch, orderStatusFilter]);
+    const filteredUsers = React.useMemo(() => users.filter(u => {
         return !userSearch || (u.name || '').toLowerCase().includes(userSearch.toLowerCase()) || (u.email || '').toLowerCase().includes(userSearch.toLowerCase());
-    });
+    }), [users, userSearch]);
 
     return (
         <div className="min-h-screen bg-brand-dark flex">
@@ -534,6 +218,7 @@ export default function AdminPage() {
                     {/* Dashboard */}
                     {tab === 'dashboard' && (
                         <div className="space-y-6">
+                            <ServiceHealth token={token} />
                             {/* Stat cards */}
                             <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                                 <StatCard label="Total Orders" value={orders.length} />
@@ -697,7 +382,7 @@ export default function AdminPage() {
                                 {filteredUsers.map(u => (
                                     <div key={u.id} className="card p-4 flex items-center gap-4 text-sm">
                                         <div className="w-8 h-8 rounded-full bg-brand-soft flex-shrink-0 overflow-hidden flex items-center justify-center text-brand-gold font-bold text-sm">
-                                            {u.profile_pic ? <img src={u.profile_pic} alt="" className="w-full h-full object-cover" /> : (u.name || 'U')[0].toUpperCase()}
+                                            {u.profile_pic ? <img loading="lazy" decoding="async" src={u.profile_pic} alt="" className="w-full h-full object-cover" /> : (u.name || 'U')[0].toUpperCase()}
                                         </div>
                                         <div className="flex-1 min-w-0">
                                             <p className="text-white font-medium">{u.name}</p>
@@ -728,7 +413,7 @@ export default function AdminPage() {
                                 {books.map(b => (
                                     <div key={b.id} className="card p-3 flex items-center gap-3">
                                         <div className="w-10 h-14 rounded overflow-hidden bg-brand-soft flex-shrink-0">
-                                            {b.image_url ? <img src={b.image_url} alt="" className="w-full h-full object-cover" /> : <BookOpen className="w-5 h-5 text-brand-gold/30 m-auto mt-4" />}
+                                            {b.image_url ? <img loading="lazy" decoding="async" src={b.image_url} alt="" className="w-full h-full object-cover" /> : <BookOpen className="w-5 h-5 text-brand-gold/30 m-auto mt-4" />}
                                         </div>
                                         <div className="flex-1 min-w-0">
                                             <p className="text-white text-sm font-medium truncate">{b.title}</p>
@@ -779,7 +464,7 @@ export default function AdminPage() {
                                         disabled={importingAll}
                                         className="btn-primary text-xs py-1.5 px-4"
                                     >
-                                        {importingAll ? 'Importing…' : `Import All (${googleResults.filter(b => { const gid = b.googleBooksId || b.volumeInfo?.id; return !gid || !books.some(x => x.google_books_id === gid); }).length})`}
+                                        {importingAll ? 'Importing…' : `Import All (${googleResults.filter(b => { const gid = b.googleBooksId || b.volumeInfo?.id; return !gid || !importedIds.has(gid); }).length})`}
                                     </button>
                                 </div>
                             )}
@@ -801,7 +486,7 @@ export default function AdminPage() {
                                         <div key={i} className={`card p-3 flex items-center gap-3 transition ${alreadyInCatalog ? 'opacity-60' : 'cursor-pointer hover:border-white/20'} ${isSelected ? 'border-brand-gold/40 bg-brand-gold/5' : ''}`}
                                             onClick={() => !alreadyInCatalog && setSelectedGoogleBooks(s => { const n = new Set(s); isSelected ? n.delete(i) : n.add(i); return n; })}
                                         >
-                                            {thumb && <img src={thumb} alt="" className="w-10 h-14 object-cover rounded flex-shrink-0" />}
+                                            {thumb && <img loading="lazy" decoding="async" src={thumb} alt="" className="w-10 h-14 object-cover rounded flex-shrink-0" />}
                                             <div className="flex-1 min-w-0">
                                                 <p className="text-white text-sm font-medium truncate">{title}</p>
                                                 <p className="text-muted text-xs">{authors}</p>
@@ -834,7 +519,7 @@ export default function AdminPage() {
 
             {/* Book form modal */}
             {bookModal && (
-                <BookFormModal book={bookModal === 'new' ? null : bookModal} onClose={() => setBookModal(null)} onSave={() => loadData('books')} />
+                <React.Suspense fallback={null}><BookFormModal book={bookModal === 'new' ? null : bookModal} onClose={() => setBookModal(null)} onSave={() => loadData('books')} /></React.Suspense>
             )}
         </div>
     );

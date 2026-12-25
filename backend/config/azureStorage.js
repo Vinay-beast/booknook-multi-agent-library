@@ -50,7 +50,10 @@ class AzureStorageService {
             // Upload options
             const uploadOptions = {
                 blobHTTPHeaders: {
-                    blobContentType: mimeType
+                    blobContentType: mimeType,
+                    ...(containerName === this.containers.bookCovers
+                        ? { blobCacheControl: 'public, max-age=31536000, immutable' }
+                        : {})
                 }
             };
 

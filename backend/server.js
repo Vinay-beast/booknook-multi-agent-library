@@ -1,19 +1,18 @@
-const path = require('path');
+const path = require('node:path');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 
-const pool = require('./config/database');
-const app = require('./app');
-const startOrderMaintenance = require('./jobs/orderMaintenance');
+async function start() {
+    const url = new URL(process.env.DATABASE_URL);
+    if (url.hostname.endsWith('.neon.tech')) {
+        await require('./db/init')(process.env.DATABASE_URL);
+    }
+    const app = require('./app');
+    await require('./config/database').query('SELECT 1');
+    const port = process.env.PORT || 5000;
+    app.listen(port, () => console.log('Database connected. Listening on port', port));
+}
 
-pool.query('SELECT 1')
-  .then(() => console.log('Database connected'))
-  .catch(error => {
-    console.error('Database connection failed:', error.message);
+start().catch(err => {
+    console.error('Startup failed', err.code || err.name);
     process.exit(1);
-  });
-
-const port = process.env.PORT || 5000;
-app.listen(port, () => {
-  console.log(`Server listening on port ${port}`);
-  startOrderMaintenance();
 });

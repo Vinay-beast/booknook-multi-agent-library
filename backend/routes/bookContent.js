@@ -61,6 +61,12 @@ router.post('/:bookId/content', auth, adminAuth, upload.single('content'), async
             [contentUrl, contentType, parseInt(page_count) || 0, bookId]
         );
 
+        await pool.query('DELETE FROM book_pages WHERE book_id = ?', [bookId]);
+        if (contentType === 'pdf') {
+            require('../services/catalogIndex').indexUpload(books[0], contentUrl, req.file.buffer)
+                .then(result => console.log('Catalog indexing', bookId, result.pages, 'pages, Azure:', result.azure))
+                .catch(err => console.error('Page indexing failed', err.code || err.name));
+        }
         res.json({
             message: 'Book content uploaded successfully',
             contentUrl,

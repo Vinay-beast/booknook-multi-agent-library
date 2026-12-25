@@ -1,51 +1,56 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import useRatings from '../hooks/useRatings';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Search, X, Filter, ChevronDown, SlidersHorizontal, Bot, Sparkles } from 'lucide-react';
 import useStore from '../store/useStore';
 import { getBooks, searchBooks } from '../lib/api';
-import { debounce } from '../lib/utils';
 import BookCard from '../components/BookCard';
 
 const PAGE_SIZE = 24;
 
 export default function CatalogPage() {
-    const { setActiveBook, toggleShoppingAgent, toggleAiChat } = useStore();
+    const toggleShoppingAgent = useStore(s => s.toggleShoppingAgent);
+    const toggleAiChat = useStore(s => s.toggleAiChat);
     const [books, setBooks] = useState([]);
+    const ratings = useRatings(books);
     const [query, setQuery] = useState('');
     const [page, setPage] = useState(1);
     const [total, setTotal] = useState(0);
     const [loading, setLoading] = useState(true);
     const [sortBy, setSortBy] = useState('default');
     const searchInputRef = useRef(null);
-    const abortRef = useRef(null);
-
+    const [search, setSearch] = useState('');
     const totalPages = Math.ceil(total / PAGE_SIZE);
 
-    async function loadBooks(q, pg) {
-        if (abortRef.current) abortRef.current.abort();
-        abortRef.current = new AbortController();
+    useEffect(() => {
+        if (query.trim() === search) return;
+        const timer = setTimeout(() => {
+            setPage(1);
+            setSearch(query.trim());
+        }, 400);
+        return () => clearTimeout(timer);
+    }, [query, search]);
+
+    useEffect(() => {
+        const controller = new AbortController();
+        const { signal } = controller;
         setLoading(true);
-        try {
-            const res = q.trim() ? await searchBooks(q.trim(), pg, PAGE_SIZE) : await getBooks(pg, PAGE_SIZE);
+        const pending = search ? searchBooks(search, page, PAGE_SIZE, signal) : getBooks(page, PAGE_SIZE, signal);
+        pending.then(res => {
+            if (signal.aborted) return;
             setBooks(res.books || []);
             setTotal(res.total ?? (res.books?.length || 0));
-        } catch (e) {
-            if (e?.name !== 'AbortError') setBooks([]);
-        } finally { setLoading(false); }
-    }
+        }).catch(() => {
+            if (!signal.aborted) { setBooks([]); setTotal(0); }
+        }).finally(() => { if (!signal.aborted) setLoading(false); });
+        return () => controller.abort();
+    }, [search, page]);
 
-    // Debounced search
-    const debouncedSearch = useCallback(debounce((q) => { setPage(1); loadBooks(q, 1); }, 400), []);
-
-    useEffect(() => { loadBooks(query, page); }, [page]);
-    useEffect(() => { setPage(1); debouncedSearch(query); }, [query]);
-
-    // Sort books client-side
-    const sorted = [...books].sort((a, b) => {
+    const sorted = useMemo(() => [...books].sort((a, b) => {
         if (sortBy === 'price_asc') return a.price - b.price;
         if (sortBy === 'price_desc') return b.price - a.price;
         if (sortBy === 'title') return a.title.localeCompare(b.title);
         return 0;
-    });
+    }), [books, sortBy]);
 
     return (
         <div className="max-w-7xl mx-auto px-4 py-8">
@@ -127,7 +132,7 @@ export default function CatalogPage() {
             ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
                     {sorted.map(book => (
-                        <BookCard key={book.id} book={book} onOpenModal={b => setActiveBook(b.id)} catalogMode />
+                        <BookCard key={book.id} book={book} rating={ratings[book.id]?.avgRating} catalogMode />
                     ))}
                 </div>
             )}

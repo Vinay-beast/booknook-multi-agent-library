@@ -49,16 +49,17 @@ router.post('/', auth, async (req, res) => {
         return res.status(400).json({ message: 'Missing required fields' });
     }
 
+    if (!(Number(total_pages) > 0)) return res.status(400).json({ message: "Invalid page count" });
     const progress_percent = Math.min(100, Math.round((current_page / total_pages) * 100 * 100) / 100);
 
     try {
         await pool.query(
             `INSERT INTO reading_progress (user_id, book_id, current_page, total_pages, progress_percent, last_read_at)
              VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-             ON DUPLICATE KEY UPDATE 
-                current_page = VALUES(current_page),
-                total_pages = VALUES(total_pages),
-                progress_percent = VALUES(progress_percent),
+             ON CONFLICT (user_id, book_id) DO UPDATE SET
+                current_page = EXCLUDED.current_page,
+                total_pages = EXCLUDED.total_pages,
+                progress_percent = EXCLUDED.progress_percent,
                 last_read_at = CURRENT_TIMESTAMP`,
             [req.user.id, book_id, current_page, total_pages, progress_percent]
         );

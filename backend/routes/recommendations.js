@@ -1,3 +1,4 @@
+const trace = require('../services/log');
 // backend/routes/recommendations.js
 // TRUE MULTI-AGENT AI RECOMMENDATION SYSTEM
 // Features: 5 Specialized Agents + Coordinator Agent
@@ -6,14 +7,13 @@
 const router = require('express').Router();
 const pool = require('../config/database');
 const auth = require('../middleware/auth');
-const https = require('https');
+const groq = require('../services/groqClient');
 
 // ============================================
 // GROQ API CONFIGURATION (FREE!)
 // ============================================
 
 const GROQ_API_KEY = process.env.GROQ_API_KEY;
-const GROQ_API_URL = 'api.groq.com';
 const groqConfig = require('../config/groq');
 const GROQ_MODEL = groqConfig.model;
 
@@ -153,88 +153,7 @@ RESPOND ONLY WITH VALID JSON:
 // ============================================
 
 async function callGroqAgent(agentType, userMessage, context = '') {
-    const agent = AGENTS[agentType];
-
-    console.log(`\n${'─'.repeat(50)}`);
-    console.log(`${agent.name} starting...`);
-    console.log(`   Role: ${agent.role}`);
-
-    return new Promise((resolve, reject) => {
-        const requestBody = JSON.stringify({
-            ...groqConfig,
-            messages: [
-                { role: 'system', content: agent.systemPrompt },
-                { role: 'user', content: context ? `${context}\n\nUser Query: ${userMessage}` : userMessage }
-            ],
-            temperature: 0.3,
-            max_tokens: 1024
-        });
-
-        const options = {
-            hostname: GROQ_API_URL,
-            path: '/openai/v1/chat/completions',
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${GROQ_API_KEY}`,
-                'Content-Length': Buffer.byteLength(requestBody)
-            }
-        };
-
-        const req = https.request(options, (res) => {
-            let body = '';
-            res.on('data', chunk => body += chunk);
-            res.on('end', () => {
-                try {
-                    const result = JSON.parse(body);
-
-                    if (result.error) {
-                        console.log(`   ❌ Error: ${result.error.message}`);
-                        reject(new Error(result.error.message));
-                        return;
-                    }
-
-                    const content = result.choices[0]?.message?.content || '';
-                    console.log(`   ✅ Response received`);
-
-                    // Try to parse JSON from response
-                    try {
-                        // Extract JSON from response (handle markdown code blocks)
-                        let jsonStr = content;
-                        if (content.includes('```json')) {
-                            jsonStr = content.split('```json')[1].split('```')[0].trim();
-                        } else if (content.includes('```')) {
-                            jsonStr = content.split('```')[1].split('```')[0].trim();
-                        }
-
-                        const parsed = JSON.parse(jsonStr);
-                        console.log(`   📤 Parsed output:`, JSON.stringify(parsed).substring(0, 100) + '...');
-                        resolve(parsed);
-                    } catch (parseErr) {
-                        console.log(`   ⚠️ Could not parse JSON, returning raw`);
-                        resolve({ raw: content });
-                    }
-                } catch (e) {
-                    console.log(`   ❌ Parse error:`, e.message);
-                    reject(e);
-                }
-            });
-        });
-
-        req.on('error', (e) => {
-            console.log(`   ❌ Request error:`, e.message);
-            reject(e);
-        });
-
-        req.setTimeout(30000, () => {
-            console.log(`   ⚠️ Timeout`);
-            req.destroy();
-            reject(new Error('Request timeout'));
-        });
-
-        req.write(requestBody);
-        req.end();
-    });
+    return groq.runAgent(AGENTS[agentType], userMessage, context);
 }
 
 // ============================================
@@ -294,7 +213,7 @@ async function getUserPurchaseHistory(userId) {
 
 async function getPopularBooks(limit = 10) {
     const [books] = await pool.query(`
-        SELECT b.*, COUNT(oi.id) as order_count,
+        SELECT b.id,b.title,b.author,b.price,b.category,b.stock,b.description,b.image_url, COUNT(DISTINCT oi.id) as order_count,
                COALESCE(AVG(r.rating), 0) as avg_rating,
                COUNT(DISTINCT r.id) as review_count
         FROM books b
@@ -317,7 +236,7 @@ async function getBookRatings(bookIds) {
                ROUND(AVG(rating), 1) as avg_rating, 
                COUNT(*) as review_count
         FROM reviews 
-        WHERE book_id IN (?)
+        WHERE book_id = ANY(?)
         GROUP BY book_id
     `, [bookIds]);
 
@@ -355,49 +274,44 @@ async function filterBooks(books, filters) {
 // ============================================
 
 async function runMultiAgentRecommendation(userQuery, userId) {
-    console.log('\n' + '═'.repeat(60));
-    console.log('🚀 MULTI-AGENT RECOMMENDATION SYSTEM');
-    console.log('═'.repeat(60));
-    console.log(`📝 Query: "${userQuery}"`);
-    console.log(`👤 User ID: ${userId || 'anonymous'}`);
-    console.log('═'.repeat(60));
+    trace('\n' + '═'.repeat(60));
+    trace('🚀 MULTI-AGENT RECOMMENDATION SYSTEM');
+    trace('═'.repeat(60));
+    trace(`📝 Query: "${userQuery}"`);
+    trace(`👤 User ID: ${userId || 'anonymous'}`);
+    trace('═'.repeat(60));
 
     const agentOutputs = {};
     const startTime = Date.now();
 
     try {
-        // ========== AGENT 1: Intent Analysis ==========
-        console.log('\n🎯 PHASE 1: Intent Analysis');
-        const intentResult = await callGroqAgent('INTENT', userQuery);
+        const [intentResult, purchaseHistory] = await Promise.all([
+            callGroqAgent('INTENT', userQuery),
+            getUserPurchaseHistory(userId)
+        ]);
         agentOutputs.intent = intentResult;
 
-        // ========== AGENT 2: User History Analysis ==========
-        console.log('\n📚 PHASE 2: User History Analysis');
-        const purchaseHistory = await getUserPurchaseHistory(userId);
-
-        if (purchaseHistory && purchaseHistory.length > 0) {
+        async function analyzeHistory() {
+            if (!purchaseHistory?.length) {
+                return { favorite_genres: [], recommendation_strategy: 'Show popular books as user is new' };
+            }
             const historyContext = `User's purchase history:\n${purchaseHistory.map(p =>
                 `- "${p.title}" by ${p.author} (${p.category}, ₹${p.price})`
             ).join('\n')}`;
 
-            const historyResult = await callGroqAgent('HISTORY', userQuery, historyContext);
-            agentOutputs.history = historyResult;
-        } else {
-            console.log('   ℹ️ No purchase history found - skipping personalization');
-            agentOutputs.history = {
-                favorite_genres: [],
-                recommendation_strategy: 'Show popular books as user is new'
-            };
+            return callGroqAgent('HISTORY', userQuery, historyContext);
         }
 
-        // ========== AGENT 3: Mood Analysis ==========
-        console.log('\n💭 PHASE 3: Mood Analysis');
         const moodContext = `Intent analysis: ${JSON.stringify(intentResult)}`;
-        const moodResult = await callGroqAgent('MOOD', userQuery, moodContext);
+        const [moodResult, history] = await Promise.all([
+            callGroqAgent('MOOD', userQuery, moodContext),
+            analyzeHistory()
+        ]);
+        agentOutputs.history = history;
         agentOutputs.mood = moodResult;
 
         // ========== AGENT 4: Search Strategy ==========
-        console.log('\n🔍 PHASE 4: Search Strategy');
+        trace('\n🔍 PHASE 4: Search Strategy');
         const searchContext = `
 Intent: ${JSON.stringify(intentResult)}
 User History: ${JSON.stringify(agentOutputs.history)}
@@ -407,13 +321,13 @@ Mood Analysis: ${JSON.stringify(moodResult)}`;
         agentOutputs.search = searchResult;
 
         // ========== Execute Database Search ==========
-        console.log('\n💾 PHASE 5: Database Search');
+        trace('\n💾 PHASE 5: Database Search');
         let books = [];
         let matchedBooks = []; // Track books that actually match the query
 
         // Primary search based on Search Agent's strategy
         if (intentResult.genre) {
-            console.log(`   Searching by genre: ${intentResult.genre}`);
+            trace(`   Searching by genre: ${intentResult.genre}`);
             books = await searchBooksByCategory(intentResult.genre, 30);
             matchedBooks = [...books]; // These are matched books
         }
@@ -430,7 +344,7 @@ Mood Analysis: ${JSON.stringify(moodResult)}`;
         const allKeywords = [...new Set(keywords.map(k => k.toLowerCase()))];
 
         if (allKeywords.length > 0) {
-            console.log(`   Searching by keywords: ${allKeywords.join(', ')}`);
+            trace(`   Searching by keywords: ${allKeywords.join(', ')}`);
             const keywordBooks = await searchBooksByKeywords(allKeywords, 30);
 
             // Add to matched books (these are relevant matches)
@@ -449,7 +363,7 @@ Mood Analysis: ${JSON.stringify(moodResult)}`;
         // Keep matched books and only add popular books to fill the gap
         if (matchedBooks.length < requestedCount) {
             const neededCount = requestedCount - matchedBooks.length + 5; // Get extra for filtering
-            console.log(`   Found ${matchedBooks.length} matching books, need ${requestedCount}. Fetching ${neededCount} popular books to fill gaps.`);
+            trace(`   Found ${matchedBooks.length} matching books, need ${requestedCount}. Fetching ${neededCount} popular books to fill gaps.`);
             const popularBooks = await getPopularBooks(neededCount);
 
             // Add popular books only if not already in matched books
@@ -471,7 +385,7 @@ Mood Analysis: ${JSON.stringify(moodResult)}`;
         }
         books = uniqueBooks;
 
-        console.log(`   📚 Found ${books.length} unique books`);
+        trace(`   📚 Found ${books.length} unique books`);
 
         // Apply filters
         const filters = {
@@ -481,10 +395,10 @@ Mood Analysis: ${JSON.stringify(moodResult)}`;
         };
 
         books = await filterBooks(books, filters);
-        console.log(`   📚 After filtering: ${books.length} books`);
+        trace(`   📚 After filtering: ${books.length} books`);
 
         // ========== Get Ratings for Books ==========
-        console.log('\n⭐ PHASE 5.5: Fetching Ratings & Reviews');
+        trace('\n⭐ PHASE 5.5: Fetching Ratings & Reviews');
         const bookIds = books.map(b => b.id);
         const ratingsMap = await getBookRatings(bookIds);
 
@@ -496,11 +410,11 @@ Mood Analysis: ${JSON.stringify(moodResult)}`;
             review_count: ratingsMap[b.id]?.review_count || 0,
             isMatched: matchedBookIds.has(b.id) // Mark if book matched the query
         }));
-        console.log(`   ⭐ Added ratings for ${Object.keys(ratingsMap).length} books`);
-        console.log(`   🎯 ${matchedBooks.length} books matched query, ${books.length - matchedBooks.length} are fallback`);
+        trace(`   ⭐ Added ratings for ${Object.keys(ratingsMap).length} books`);
+        trace(`   🎯 ${matchedBooks.length} books matched query, ${books.length - matchedBooks.length} are fallback`);
 
         // ========== AGENT 5: Ranking ==========
-        console.log('\n📊 PHASE 6: Ranking');
+        trace('\n📊 PHASE 6: Ranking');
         const booksForRanking = books.slice(0, 15).map(b => ({
             id: b.id,
             title: b.title,
@@ -538,7 +452,7 @@ IMPORTANT:
 
         // ========== Get Top Ranked Books ==========
         // Use book_count from intent (already defined earlier)
-        console.log(`   📚 User requested ${requestedCount} book(s)`);
+        trace(`   📚 User requested ${requestedCount} book(s)`);
 
         let finalBooks = [];
 
@@ -572,7 +486,7 @@ IMPORTANT:
 
         // Fallback if ranking didn't work - prioritize matched books
         if (finalBooks.length < requestedCount) {
-            console.log(`   ⚠️ Ranking returned ${finalBooks.length} books, using fallback to fill ${requestedCount - finalBooks.length} slots`);
+            trace(`   ⚠️ Ranking returned ${finalBooks.length} books, using fallback to fill ${requestedCount - finalBooks.length} slots`);
             const existingIds = new Set(finalBooks.map(b => b.id));
 
             // First, add remaining matched books
@@ -597,7 +511,7 @@ IMPORTANT:
         }
 
         // ========== AGENT 6: Coordinator (Final Response) ==========
-        console.log('\n🤖 PHASE 7: Generating Response');
+        trace('\n🤖 PHASE 7: Generating Response');
         const coordinatorContext = `
 User Query: "${userQuery}"
 
@@ -619,11 +533,11 @@ ${finalBooks.map((b, i) => `${i + 1}. "${b.title}" by ${b.author} (₹${b.price}
         // ========== Final Output ==========
         const endTime = Date.now();
 
-        console.log('\n' + '═'.repeat(60));
-        console.log('✅ MULTI-AGENT PROCESS COMPLETE');
-        console.log(`   ⏱️ Total time: ${endTime - startTime}ms`);
-        console.log(`   📚 Books recommended: ${finalBooks.length}`);
-        console.log('═'.repeat(60) + '\n');
+        trace('\n' + '═'.repeat(60));
+        trace('✅ MULTI-AGENT PROCESS COMPLETE');
+        trace(`   ⏱️ Total time: ${endTime - startTime}ms`);
+        trace(`   📚 Books recommended: ${finalBooks.length}`);
+        trace('═'.repeat(60) + '\n');
 
         return {
             success: true,
@@ -683,14 +597,14 @@ ${finalBooks.map((b, i) => `${i + 1}. "${b.title}" by ${b.author} (₹${b.price}
         };
 
     } catch (error) {
-        console.error('❌ Multi-Agent Error:', error);
+        console.error('Recommendation fallback', error.statusCode || error.name);
 
         // Fallback: return popular books
         const popularBooks = await getPopularBooks(5);
 
         return {
             success: false,
-            message: "I found some popular books you might enjoy!",
+            message: popularBooks.length ? "Here are popular books from our catalog." : "The catalog is empty. Add books to start getting recommendations.",
             recommendations: popularBooks,
             error: error.message,
             debug: {
@@ -740,8 +654,8 @@ router.get('/test', async (req, res) => {
     try {
         const testQuery = req.query.q || 'I want a philosophy book under 300 rupees';
 
-        console.log('\n🧪 TEST MODE');
-        console.log(`   Query: "${testQuery}"`);
+        trace('\n🧪 TEST MODE');
+        trace(`   Query: "${testQuery}"`);
 
         const result = await runMultiAgentRecommendation(testQuery, null);
         res.json(result);

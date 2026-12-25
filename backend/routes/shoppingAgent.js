@@ -1,3 +1,4 @@
+const trace = require('../services/log');
 // ============================================
 // SHOPPING AGENT API - AI Shopping Assistant
 // Uses Groq AI to understand user intent
@@ -5,68 +6,18 @@
 // ============================================
 
 const router = require('express').Router();
-const https = require('https');
+const groq = require('../services/groqClient');
 const pool = require('../config/database');
 const auth = require('../middleware/auth');
 
 // Groq API Config (using same as bookSearch)
-const GROQ_API_KEY = process.env.GROQ_API_KEY;
-const GROQ_API_URL = 'api.groq.com';
-const groqConfig = require('../config/groq');
 
 // ============================================
 // GROQ API HELPER
 // ============================================
 
 async function callGroqAI(systemPrompt, userMessage) {
-    return new Promise((resolve, reject) => {
-        const payload = JSON.stringify({
-            ...groqConfig,
-            messages: [
-                { role: 'system', content: systemPrompt },
-                { role: 'user', content: userMessage }
-            ],
-            temperature: 0.3,
-            max_tokens: 500
-        });
-
-        const options = {
-            hostname: GROQ_API_URL,
-            path: '/openai/v1/chat/completions',
-            method: 'POST',
-            headers: {
-                'Authorization': `Bearer ${GROQ_API_KEY}`,
-                'Content-Type': 'application/json',
-                'Content-Length': Buffer.byteLength(payload)
-            }
-        };
-
-        const req = https.request(options, (res) => {
-            let data = '';
-            res.on('data', chunk => data += chunk);
-            res.on('end', () => {
-                try {
-                    const parsed = JSON.parse(data);
-                    if (parsed.error) {
-                        reject(new Error(parsed.error.message || 'Groq API error'));
-                        return;
-                    }
-                    const content = parsed.choices?.[0]?.message?.content;
-                    if (!content) {
-                        reject(new Error('No response from AI'));
-                        return;
-                    }
-                    resolve(content);
-                } catch (err) {
-                    reject(new Error('Failed to parse AI response: ' + err.message));
-                }
-            });
-        });
-
-        req.on('error', reject);
-        req.write(payload);
-        req.end();
-    });
+    return groq.complete(systemPrompt, userMessage, 768);
 }
 
 // ============================================
@@ -119,7 +70,7 @@ async function findBookByQuery(bookQuery) {
     );
 
     if (exactMatch.length > 0) {
-        console.log('✓ Exact match found');
+        trace('✓ Exact match found');
         return exactMatch[0];
     }
 
@@ -131,11 +82,11 @@ async function findBookByQuery(bookQuery) {
         .filter(w => w.length > 2 && !stopWords.includes(w));
 
     if (words.length === 0) {
-        console.log('✗ No meaningful words in query');
+        trace('✗ No meaningful words in query');
         return null;
     }
 
-    console.log('📝 Search words extracted:', words);
+    trace('📝 Search words extracted:', words);
 
     // Build OR conditions for each word
     const conditions = words.map(() =>
@@ -151,7 +102,7 @@ async function findBookByQuery(bookQuery) {
         params
     );
 
-    console.log(`📚 Found ${candidates.length} candidate books`);
+    trace(`📚 Found ${candidates.length} candidate books`);
 
     if (candidates.length === 0) {
         return null;
@@ -159,7 +110,7 @@ async function findBookByQuery(bookQuery) {
 
     // If only one candidate, return it directly
     if (candidates.length === 1) {
-        console.log('✓ Single candidate found');
+        trace('✓ Single candidate found');
         const [fullBook] = await pool.query('SELECT * FROM books WHERE id = ?', [candidates[0].id]);
         return fullBook[0];
     }
@@ -193,18 +144,18 @@ RESPOND ONLY WITH VALID JSON:
 If no good match exists, use: {"book_id": null, "confidence": 0, "matched_title": null}`;
 
     try {
-        console.log('🤖 Asking AI to find best match...');
+        trace('🤖 Asking AI to find best match...');
         const aiResponse = await callGroqAI(matchPrompt, `Find the best matching book for: "${bookQuery}"`);
 
         // Parse AI response
         const jsonMatch = aiResponse.match(/\{[\s\S]*\}/);
         const result = JSON.parse(jsonMatch ? jsonMatch[0] : aiResponse);
 
-        console.log('🎯 AI Match Result:', result);
+        trace('🎯 AI Match Result:', result);
 
         // Require at least 50% confidence
         if (!result.book_id || result.confidence < 50) {
-            console.log('✗ Low confidence or no match');
+            trace('✗ Low confidence or no match');
             return null;
         }
 
@@ -212,7 +163,7 @@ If no good match exists, use: {"book_id": null, "confidence": 0, "matched_title"
         const [matchedBooks] = await pool.query('SELECT * FROM books WHERE id = ?', [result.book_id]);
 
         if (matchedBooks.length > 0) {
-            console.log(`✓ AI matched: "${matchedBooks[0].title}" (${result.confidence}% confidence)`);
+            trace(`✓ AI matched: "${matchedBooks[0].title}" (${result.confidence}% confidence)`);
             return matchedBooks[0];
         }
 
@@ -221,7 +172,7 @@ If no good match exists, use: {"book_id": null, "confidence": 0, "matched_title"
     } catch (error) {
         console.error('⚠ AI matching failed:', error.message);
         // Fallback: return first candidate
-        console.log('↩ Falling back to first candidate');
+        trace('↩ Falling back to first candidate');
         const [fullBook] = await pool.query('SELECT * FROM books WHERE id = ?', [candidates[0].id]);
         return fullBook.length > 0 ? fullBook[0] : null;
     }
@@ -245,7 +196,7 @@ async function prepareOrderData(userId, bookId, mode, rentalDays = null, giftEma
         // Validate payment method for non-buy modes
         if ((mode === 'rent' || mode === 'gift') && paymentMethod === 'cod') {
             paymentMethod = 'online'; // Force online for rent/gift
-            console.log('⚠ COD not available for rent/gift, using online payment');
+            trace('⚠ COD not available for rent/gift, using online payment');
         }
 
         // Validate rental days (only 30 or 60 allowed)
@@ -356,27 +307,31 @@ router.post('/process', auth, async (req, res) => {
             });
         }
 
-        console.log('\n🛒 Shopping Agent Processing:', query);
-        console.log('User ID:', req.user.id);
+        trace('\n🛒 Shopping Agent Processing:', query);
+        trace('User ID:', req.user.id);
 
         // STEP 1: Extract intent using AI
-        console.log('\n📊 Step 1: Analyzing intent...');
-        const intentResponse = await callGroqAI(INTENT_SYSTEM_PROMPT, query);
-
+        trace('\n📊 Step 1: Analyzing intent...');
         let intent;
+        let source = 'Groq';
         try {
-            // Extract JSON from response (handle markdown code blocks)
-            const jsonMatch = intentResponse.match(/\{[\s\S]*\}/);
-            intent = JSON.parse(jsonMatch ? jsonMatch[0] : intentResponse);
-        } catch (err) {
-            console.error('Failed to parse intent:', err);
-            return res.status(500).json({
-                success: false,
-                message: 'Failed to understand your request. Please try rephrasing.'
-            });
+            const response = await callGroqAI(INTENT_SYSTEM_PROMPT, query);
+            intent = JSON.parse(response.match(/\{[\s\S]*\}/)?.[0] || response);
+        } catch {
+            source = 'catalog rules';
+            const command = query.trim().match(/^(?:please\s+)?(buy|rent|gift)\s+(.+)$/i);
+            if (!command) return res.status(400).json({ message: 'Try "buy Dune" or "rent Dune for 30 days".' });
+            const email = command[2].match(/\bto\s+(\S+@\S+\.\S+)$/i);
+            const rental = command[2].match(/\bfor\s+(30|60)\s+days?$/i);
+            intent = {
+                action: command[1].toLowerCase(), confidence: 100, gift_email: email?.[1],
+                rental_days: Number(rental?.[1] || 30),
+                payment_method: /\b(cod|cash on delivery)$/i.test(query) ? 'cod' : 'online',
+                book_query: command[2].replace(/\s+(?:to\s+\S+@\S+|for\s+(?:30|60)\s+days?|(?:with\s+)?(?:cod|cash on delivery))$/i, '').trim()
+            };
         }
 
-        console.log('Intent extracted:', intent);
+        trace('Intent extracted:', intent);
 
         // Validate intent
         if (!intent.action || intent.action === 'unknown' || intent.confidence < 50) {
@@ -404,7 +359,7 @@ router.post('/process', auth, async (req, res) => {
         }
 
         // STEP 2: Find the book
-        console.log('\n📚 Step 2: Searching for book:', intent.book_query);
+        trace('\n📚 Step 2: Searching for book:', intent.book_query);
         const book = await findBookByQuery(intent.book_query);
 
         if (!book) {
@@ -415,7 +370,7 @@ router.post('/process', auth, async (req, res) => {
             });
         }
 
-        console.log('Book found:', book.title, 'by', book.author);
+        trace('Book found:', book.title, 'by', book.author);
 
         // Check stock for buy mode
         if (intent.action === 'buy' && book.stock < 1) {
@@ -436,7 +391,7 @@ router.post('/process', auth, async (req, res) => {
             let days = intent.rental_days || 30;
             if (days !== 30 && days !== 60) {
                 days = days <= 45 ? 30 : 60;
-                console.log(`Rental days adjusted from ${intent.rental_days} to ${days} (only 30/60 allowed)`);
+                trace(`Rental days adjusted from ${intent.rental_days} to ${days} (only 30/60 allowed)`);
                 intent.rental_days = days;
             }
         }
@@ -454,7 +409,7 @@ router.post('/process', auth, async (req, res) => {
         }
 
         // STEP 3: Prepare order data (NOT creating order yet)
-        console.log('\n💳 Step 3: Preparing order data...');
+        trace('\n💳 Step 3: Preparing order data...');
         const preparedOrder = await prepareOrderData(
             req.user.id,
             book.id,
@@ -465,7 +420,7 @@ router.post('/process', auth, async (req, res) => {
             paymentMethod
         );
 
-        console.log('Order prepared (not created yet)');
+        trace('Order prepared (not created yet)');
 
         // STEP 4: Generate friendly response
         let message = '';
@@ -502,6 +457,7 @@ router.post('/process', auth, async (req, res) => {
         return res.json({
             success: true,
             message,
+            source,
             deliveryInfo,
             paymentInfo,
             action: intent.action,
