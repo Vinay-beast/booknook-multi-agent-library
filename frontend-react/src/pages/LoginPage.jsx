@@ -1,5 +1,5 @@
 import { googleIdToken, loadGoogle } from '../lib/google';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { ArrowRight, LoaderCircle } from 'lucide-react';
 import AuthLayout from '../components/AuthLayout';
@@ -8,12 +8,19 @@ import toast from 'react-hot-toast';
 import useStore from '../store/useStore';
 import { login, loginWithGoogle } from '../lib/api';
 
+function prepareGoogle() {
+    loadGoogle().catch(() => {}); // Allow email sign-in even when the Google SDK is unavailable.
+}
+
 export default function LoginPage() {
     const navigate = useNavigate();
     const setAuth = useStore(s => s.setAuth);
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
     const [loading, setLoading] = useState(false);
+
+    // Touch devices often have no hover or focus before the sign-in tap.
+    useEffect(prepareGoogle, []);
 
     // Fetch the library UI alongside authentication, before navigating there.
     function preloadLibrary() {
@@ -35,21 +42,18 @@ export default function LoginPage() {
     }
 
     async function handleGoogle() {
-        setLoading('google');
+        setLoading('preparing');
         try {
-            const idToken = await googleIdToken();
-            setLoading('connecting');
+            const signIn = googleIdToken(() => setLoading('google'));
             preloadLibrary();
+            const idToken = await signIn;
+            setLoading('connecting');
             const { token, user } = await loginWithGoogle(idToken);
             setAuth(token, user);
             navigate(user?.is_admin ? '/admin' : '/home', { replace: true });
         } catch (err) {
             toast.error(err.message || 'Google sign-in failed');
         } finally { setLoading(false); }
-    }
-
-    function prepareGoogle() {
-        loadGoogle().catch(() => {}); // A click retries a failed preload.
     }
 
     return (
@@ -78,7 +82,8 @@ export default function LoginPage() {
                     <path fill="#FBBC05" d="M5.84 14.09a6.6 6.6 0 0 1 0-4.18V7.07H2.18a11 11 0 0 0 0 9.86Z"/>
                     <path fill="#EA4335" d="M12 5.36c1.62 0 3.06.56 4.2 1.64l3.14-3.15A10.5 10.5 0 0 0 12 1a11 11 0 0 0-9.82 6.07l3.66 2.84A6.6 6.6 0 0 1 12 5.36Z"/>
                 </svg>
-                {loading && loading !== 'email' ? 'Signing in…' : 'Continue with Google'}
+                {loading === 'preparing' ? 'Opening Google…' : loading === 'google' ? 'Waiting for Google…' :
+                    loading === 'connecting' ? 'Finishing sign-in…' : 'Continue with Google'}
             </button>
             <p className="mt-7 text-sm text-muted text-center">
                 New to BookNook? <Link className="font-semibold text-brand-rust hover:underline" to="/register">Create an account</Link>

@@ -18,7 +18,7 @@ const notifications = (
                 borderRadius: '8px',
                 fontSize: '14px',
             },
-            success: { iconTheme: { primary: '#24554a', secondary: '#fff' } },
+            success: { iconTheme: { primary: '#a07830', secondary: '#fff' } },
             error: { iconTheme: { primary: '#ef4444', secondary: '#fff' } },
         }}
     />

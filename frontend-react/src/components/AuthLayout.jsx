@@ -15,7 +15,7 @@ export default function AuthLayout({ title, description, loading, children }) {
 
     return (
         <main className="min-h-dvh grid md:grid-cols-2 bg-[#fffcf7]">
-            <div className="relative h-[clamp(7rem,21svh,14rem)] md:h-auto bg-pine">
+            <div className="relative h-[clamp(7rem,21svh,14rem)] md:h-auto bg-brand-soft">
                 <picture>
                     <source media="(max-width: 767px)" srcSet={smallRoom} />
                     <img alt="" src={room} className="absolute inset-0 h-full w-full object-cover object-[center_73%] md:object-center" />
@@ -28,7 +28,9 @@ export default function AuthLayout({ title, description, loading, children }) {
                     <p className="text-muted text-[15px] mt-2 mb-7">{description}</p>
                     {children}
                     {slow && <p className="mt-4 text-sm text-center text-muted" role="status">
-                        {loading === 'google' ? 'Waiting for Google sign-in…' : 'Still connecting. The first request can take a little longer.'}
+                        {loading === 'preparing' ? 'Loading Google sign-in. Check your connection if this takes too long.' :
+                            loading === 'google' ? 'Complete sign-in in the Google window.' :
+                            'Connecting to BookNook. The first request can take a little longer.'}
                     </p>}
                 </div>
             </div>

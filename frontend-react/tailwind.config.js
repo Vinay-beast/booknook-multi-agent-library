@@ -10,8 +10,9 @@ export default {
                 ink: '#28241f',
                 muted: '#665f56',
                 line: '#e2dcd3',
-                pine: '#24554a',
                 brand: {
+                    gold: '#a07830',
+                    bronze: '#795416',
                     rust: '#993e21',
                     deep: '#793017',
                     paper: '#faf8f4',
@@ -21,9 +22,9 @@ export default {
                 }
             },
             fontFamily: {
-                display: ['Georgia', 'serif'],
+                display: ['"Inter Variable"', 'sans-serif'],
                 body: ['"Inter Variable"', 'sans-serif'],
-                serif: ['Georgia', 'serif'],
+                serif: ['"Inter Variable"', 'sans-serif'],
                 sans: ['"Inter Variable"', 'sans-serif'],
             },
             animation: {

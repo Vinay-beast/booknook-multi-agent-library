@@ -1,7 +1,20 @@
 import firebaseConfig from '../config/firebase.json';
 import { loadScript } from './sdk';
 
-export async function loadGoogle() {
+let auth;
+let pending;
+
+export function loadGoogle() {
+    if (!pending) {
+        pending = initializeGoogle().catch(error => {
+            pending = null; // A network failure during warmup must not block a later attempt.
+            throw error;
+        });
+    }
+    return pending;
+}
+
+async function initializeGoogle() {
     const base = 'https://www.gstatic.com/firebasejs/9.6.7/';
     // Download both scripts together, but always execute the app SDK first.
     if (!window.firebase && !document.getElementById('firebase-auth-preload')) {
@@ -24,11 +37,16 @@ export async function loadGoogle() {
             appId: import.meta.env.VITE_FIREBASE_APP_ID || firebaseConfig.appId,
         });
     }
+    // Let Firebase restore its state while the form is visible. Only a click opens Google.
+    auth = window.firebase.auth();
+    return auth;
 }
 
-export async function googleIdToken() {
-    await loadGoogle();
+export async function googleIdToken(onReady) {
+    // When preloaded, start the popup synchronously during the user's click.
+    const client = auth ?? await loadGoogle();
     const provider = new window.firebase.auth.GoogleAuthProvider();
-    const result = await window.firebase.auth().signInWithPopup(provider);
+    onReady?.();
+    const result = await client.signInWithPopup(provider);
     return result.user.getIdToken();
 }

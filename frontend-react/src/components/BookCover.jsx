@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Feather, Leaf, MoonStar, Sprout, Sun, Trees } from 'lucide-react';
 
-const colors = ['#23554d', '#7c3540', '#314d66', '#904521', '#504261', '#405535'];
+const colors = ['#795416', '#7c3540', '#314d66', '#904521', '#504261', '#683d2c'];
 const motifs = [Leaf, Feather, MoonStar, Sun, Trees, Sprout];
 
 // Keep a book identifiable even when an external cover is missing or unavailable.

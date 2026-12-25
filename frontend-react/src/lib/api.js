@@ -170,12 +170,27 @@ export async function searchBooks(query, page = 1, limit = 20, signal, sort = 'd
     const books = (res?.books || res || []).map(mapBook);
     return { books, total: res?.total ?? books.length };
 }
-export async function getBookById(id) { return mapBook(await GET(`/books/${id}`)); }
+export async function getBookById(id) { return mapBook(await GET(`/books/${encodeURIComponent(id)}`)); }
 
 // ---------- Orders ----------
 export async function placeOrder(token, data) { return POST('/orders', data, { token }); }
-export function getOrderPage(token, page, status, signal) {
-    return GET(`/orders?page=${page}&status=${encodeURIComponent(status)}`, { token, signal });
+export const ORDER_PAGE_SIZE = 20;
+
+export async function getOrderPage(token, page, status, signal) {
+    const data = await GET(`/orders?page=${page}&status=${encodeURIComponent(status)}`, { token, signal });
+    if (Array.isArray(data)) {
+        // Earlier deployments return the entire history, newest first, and ignore query parameters.
+        // Number before filtering so the same order keeps its number across tabs.
+        const matches = data
+            .map((order, index) => ({ ...order, display_number: order.display_number ?? data.length - index }))
+            .filter(order => status === 'all' || (order.status || 'pending').toLowerCase() === status);
+        const start = (page - 1) * ORDER_PAGE_SIZE;
+        return { orders: matches.slice(start, start + ORDER_PAGE_SIZE), total: matches.length };
+    }
+    if (!Array.isArray(data?.orders) || !Number.isInteger(data.total) || data.total < 0) {
+        throw new Error('Unexpected order history response');
+    }
+    return data;
 }
 export async function getOrders(token) {
     const res = await GET('/orders', { token });

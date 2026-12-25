@@ -2,7 +2,7 @@ import BookCover from '../components/BookCover';
 import { useState, useEffect } from 'react';
 import { Package, ChevronDown, ChevronUp, RefreshCw } from 'lucide-react';
 import useStore from '../store/useStore';
-import { getOrderPage } from '../lib/api';
+import { getBookById, getOrderPage, ORDER_PAGE_SIZE } from '../lib/api';
 import { money, formatDate, calcETA } from '../lib/utils';
 
 const STATUS_COLORS = {
@@ -16,6 +16,37 @@ const STATUS_COLORS = {
     active: 'bg-blue-100 text-blue-900 border border-blue-200',
     completed: 'bg-violet-100 text-violet-900 border border-violet-200',
 };
+
+function OrderItem({ item, mode }) {
+    const [book, setBook] = useState(null);
+    const title = item.title || item.book_title;
+    const quantity = item.qty || item.quantity || 1;
+
+    useEffect(() => {
+        // The older API only supplies book IDs. Look them up for expanded orders only.
+        if (title || !item.book_id) return;
+        let active = true;
+        getBookById(item.book_id).then(data => {
+            if (active) setBook(data);
+        }).catch(() => {}); // Keep the original line and price if the book is unavailable.
+        return () => { active = false; };
+    }, [title, item.book_id]);
+
+    return (
+        <div className="flex gap-3 items-start">
+            <div className="w-14 h-20 rounded-lg bg-brand-soft shrink-0 overflow-hidden border border-line">
+                <BookCover book={book || item} compact />
+            </div>
+            <div className="flex-1 min-w-0">
+                <p className="text-sm font-medium line-clamp-2 break-words">
+                    {title || book?.title || (item.book_id ? `Book #${item.book_id}` : 'Book')}
+                </p>
+                <p className="text-xs text-muted">{item.mode || item.purchase_type || mode || 'Purchase'} × {quantity}</p>
+            </div>
+            <span className="text-sm shrink-0">{money((item.price ?? item.unit_price ?? 0) * quantity)}</span>
+        </div>
+    );
+}
 
 function OrderCard({ order, displayNum }) {
     const [expanded, setExpanded] = useState(false);
@@ -72,16 +103,7 @@ function OrderCard({ order, displayNum }) {
                     <div className="space-y-3">
                         {items.length === 0 && <p className="text-muted text-sm">No item details</p>}
                         {items.map((item, i) => (
-                            <div key={i} className="flex gap-3 items-start">
-                                <div className="w-14 h-20 rounded-lg bg-brand-soft flex-shrink-0 overflow-hidden border border-black/[0.06]">
-                                    <BookCover book={item} compact />
-                                </div>
-                                <div className="flex-1 min-w-0">
-                                    <p className="text-sm text-ink font-medium truncate">{item.title || item.book_title || (item.book_id ? `Book #${item.book_id}` : 'Book')}</p>
-                                    <p className="text-xs text-muted">{item.mode || item.purchase_type || order.mode || 'Purchase'} × {item.qty || item.quantity || 1}</p>
-                                </div>
-                                <span className="text-sm text-ink flex-shrink-0">{money((item.price ?? item.unit_price ?? 0) * (item.qty || item.quantity || 1))}</span>
-                            </div>
+                            <OrderItem key={item.id ?? i} item={item} mode={order.mode} />
                         ))}
                     </div>
 
@@ -133,20 +155,24 @@ export default function OrdersPage() {
 
     const [page, setPage] = useState(1);
     const [total, setTotal] = useState(0);
-    const [failed, setFailed] = useState(false);
+    const [error, setError] = useState(null);
+    const logout = useStore(s => s.logout);
     const [refresh, setRefresh] = useState(0);
     useEffect(() => {
         const controller = new AbortController();
         const { signal } = controller;
         setLoading(true);
-        setFailed(false);
+        setError(null);
         getOrderPage(token, page, filter, signal).then(data => {
             if (signal.aborted) return;
             if (!data.orders.length && page > 1) { setPage(1); return; }
             setOrders(data.orders);
             setTotal(data.total);
-        }).catch(() => {
-            if (!signal.aborted) { setFailed(true); setOrders([]); setTotal(0); }
+        }).catch(err => {
+            if (signal.aborted) return;
+            setError(err);
+            setOrders([]);
+            setTotal(0);
         }).finally(() => { if (!signal.aborted) setLoading(false); });
         return () => controller.abort();
     }, [token, page, filter, refresh]);
@@ -158,7 +184,7 @@ export default function OrdersPage() {
             <div className="flex items-center justify-between mb-6">
                 <div>
                     <h1 className="text-4xl">My orders</h1>
-                    <p className="text-muted text-sm mt-1">{failed ? 'Orders unavailable' : loading ? 'Loading...' : `${total} order${total !== 1 ? 's' : ''} total`}</p>
+                    <p className="text-muted text-sm mt-1">{error ? 'Orders unavailable' : loading ? 'Loading...' : `${total} order${total !== 1 ? 's' : ''} total`}</p>
                 </div>
                 <button aria-label="Refresh orders" onClick={() => setRefresh(v => v + 1)} disabled={loading} className="icon-btn">
                     <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
@@ -182,24 +208,33 @@ export default function OrdersPage() {
                 <div className="space-y-3">
                     {[1, 2, 3].map(i => <div key={i} className="skeleton h-24 rounded-xl" />)}
                 </div>
-            ) : failed ? (
+            ) : error ? (
                 <div className="text-center py-20" role="alert">
-                    <p className="text-muted mb-3">Couldn’t load your orders.</p>
-                    <button className="btn-secondary" onClick={() => setRefresh(n => n + 1)}>Retry</button>
+                    {error.status === 401 ? (
+                        <>
+                            <p className="text-muted mb-3">Your session has expired. Sign in again to see your orders.</p>
+                            <button className="btn-secondary" onClick={logout}>Sign in</button>
+                        </>
+                    ) : (
+                        <>
+                            <p className="text-muted mb-3">Couldn’t load your orders.</p>
+                            <button className="btn-secondary" onClick={() => setRefresh(n => n + 1)}>Retry</button>
+                        </>
+                    )}
                 </div>
             ) : orders.length === 0 ? (
                 <div className="text-center py-20">
                     <Package className="w-12 h-12 text-muted mx-auto mb-3" />
-                    <p className="text-muted">No {filter !== 'all' ? filter : ''} orders found</p>
+                    <p className="text-muted">{filter === 'all' ? 'No orders yet' : `No ${filter} orders found`}</p>
                 </div>
             ) : (
                 <div className="space-y-3">
                     {orders.map(o => <OrderCard key={o.id || o.order_id} order={o} displayNum={o.display_number} />)}
                 </div>
             )}
-            {(page > 1 || total > 20) && <div className="flex justify-between mt-4">
+            {!error && (page > 1 || total > ORDER_PAGE_SIZE) && <div className="flex justify-between mt-4">
                 <button disabled={loading || page === 1} className="btn-secondary" onClick={() => setPage(page - 1)}>Previous</button>
-                <button disabled={loading || page * 20 >= total} className="btn-secondary" onClick={() => setPage(page + 1)}>Next</button>
+                <button disabled={loading || page * ORDER_PAGE_SIZE} className="btn-secondary" onClick={() => setPage(page + 1)}>Next</button>
             </div>}
         </div>
     );

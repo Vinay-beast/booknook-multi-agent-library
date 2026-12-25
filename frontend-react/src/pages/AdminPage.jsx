@@ -218,7 +218,7 @@ export default function AdminPage() {
                             </div>
                             <div className="grid grid-cols-2 md:grid-cols-4 gap-2 sm:gap-4 -mt-2">
                                 <StatCard label="Pending Orders" value={pendingCount} accent="#993e21" />
-                                <StatCard label="Delivered" value={deliveredCount} accent="#21624b" />
+                                <StatCard label="Delivered" value={deliveredCount} accent="#15803d" />
                                 <StatCard label="Cancelled" value={countFor('Cancelled')} accent="#ac342e" />
                                 <StatCard label="Active Rentals" value={countFor('Active')} accent="#2455a0" />
                             </div>
@@ -226,7 +226,7 @@ export default function AdminPage() {
                                 <div className="grid grid-cols-2 md:grid-cols-3 gap-4 -mt-2">
                                     <StatCard label="New Users (7d)" value={stats.newUsersCount ?? '–'} accent="#6b38a3" />
                                     <StatCard label="Low Stock Books" value={stats.counts?.low ?? '–'} accent="#ac342e" sub={stats.lowStock?.length > 0 ? 'Needs restock' : 'All stocked'} />
-                                    <StatCard label="Payment Success" value={paymentSuccessRate} accent="#21624b" />
+                                    <StatCard label="Payment Success" value={paymentSuccessRate} accent="#15803d" />
                                 </div>
                             )}
 

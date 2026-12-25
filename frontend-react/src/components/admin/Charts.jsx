@@ -14,7 +14,7 @@ export function StatCard({ label, value, sub, accent }) {
 
 // ---------- Revenue bar chart (SVG-free, CSS bars) ----------
 export function RevenueChart({ orders }) {
-    const STATUS_COLORS = { Pending: '#993e21', Delivered: '#21624b', Cancelled: '#ac342e', Active: '#2455a0', Completed: '#8b5cf6' };
+    const STATUS_COLORS = { Pending: '#993e21', Delivered: '#22c55e', Cancelled: '#ac342e', Active: '#2455a0', Completed: '#8b5cf6' };
     const statuses = Object.keys(STATUS_COLORS);
     const data = statuses.map(s => ({
         label: s,
@@ -97,7 +97,7 @@ export function PaymentStatusDonut({ data }) {
     if (total === 0) return null;
     const r = 38, cx = 55, cy = 55;
     const C = 2 * Math.PI * r;
-    const COLORS = { completed: '#21624b', failed: '#ac342e', pending: '#993e21', unknown: '#6b7280' };
+    const COLORS = { completed: '#22c55e', failed: '#ac342e', pending: '#993e21', unknown: '#6b7280' };
     let cumDeg = -90;
     return (
         <div className="card p-5">

@@ -173,7 +173,7 @@ export default function Navbar() {
                             {user?.profile_pic ? (
                                 <img loading="lazy" decoding="async" src={user.profile_pic} alt="" className="w-8 h-8 rounded-full object-cover ring-1 ring-brand-rust/30" />
                             ) : (
-                                <span className="w-8 h-8 rounded-full bg-pine text-white grid place-items-center text-sm font-semibold">
+                                <span className="w-8 h-8 rounded-full bg-brand-gold/20 text-brand-bronze grid place-items-center text-sm font-semibold">
                                     {(user?.name || 'U')[0].toUpperCase()}
                                 </span>
                             )}

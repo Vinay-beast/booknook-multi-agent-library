@@ -197,3 +197,34 @@ test('signing out clears the restored account, panels and cart', async () => {
     assert.equal(store.getState().panel, null);
     assert.equal(store.getState().cart.length, 0);
 });
+
+test('orders accept the older list response and keep order numbers stable across filters and pages', async t => {
+    const { getOrderPage } = await import('../src/lib/api.js');
+    const history = Array.from({ length: 43 }, (_, index) => ({
+        id: 100 - index, status: index % 2 === 0 ? 'Cancelled' : 'Delivered',
+        items: [{ title: 'A book' }]
+    }));
+    t.mock.method(globalThis, 'fetch', async () => Response.json(history));
+    const first = await getOrderPage('fixture', 1, 'all');
+    const second = await getOrderPage('fixture', 2, 'cancelled');
+    assert.equal(first.total, 43);
+    assert.equal(first.orders.length, 20);
+    assert.equal(first.orders[0].display_number, 43);
+    assert.equal(second.total, 22);
+    assert.deepEqual(second.orders.map(o => o.display_number), [3, 1]);
+    assert.equal(second.orders[0].items[0].title, 'A book');
+    assert.deepEqual(await getOrderPage('fixture', 1, 'active'), { orders: [], total: 0 });
+});
+
+test('orders preserve server pages, distinguish empty history and propagate sign-in errors', async t => {
+    const { getOrderPage } = await import('../src/lib/api.js');
+    const page = { orders: [{ id: 7, display_number: 12, status: 'Delivered' }], total: 21 };
+    const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(page));
+    assert.deepEqual(await getOrderPage('fixture', 2, 'delivered'), page);
+    fetch.mock.mockImplementation(async () => Response.json([]));
+    assert.deepEqual(await getOrderPage('fixture', 1, 'all'), { orders: [], total: 0 });
+    fetch.mock.mockImplementation(async () => Response.json({ message: 'Expired' }, { status: 401 }));
+    await assert.rejects(getOrderPage('fixture', 1, 'all'), { status: 401 });
+    fetch.mock.mockImplementation(async () => Response.json({}));
+    await assert.rejects(getOrderPage('fixture', 1, 'all'), /Unexpected order/);
+});

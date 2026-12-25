@@ -38,7 +38,7 @@ function LibraryCard({ item, onOpen }) {
                 <span className="font-semibold leading-snug line-clamp-2">{book.title}</span>
                 <span className="text-muted text-sm truncate mt-0.5">{book.author}</span>
                 {item.expires_at && <span className="text-xs text-brand-deep mt-1">Due {formatDate(item.expires_at)}</span>}
-                {item.gifted && <span className="text-xs mt-1 text-pine">Gifted book</span>}
+                {item.gifted && <span className="text-xs mt-1 text-brand-bronze">Gifted book</span>}
                 {progress && (
                     <span className="mt-2">
                         <span className="block progress-track"><span className="block progress-fill" style={{ width: `${pct}%` }} /></span>

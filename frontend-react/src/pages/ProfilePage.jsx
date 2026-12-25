@@ -151,7 +151,7 @@ export default function ProfilePage() {
                                 {displayPic ? (
                                     <img src={displayPic} alt="Profile" className="w-full h-full object-cover" />
                                 ) : (
-                                    <div className="w-full h-full grid place-items-center text-2xl md:text-3xl font-display bg-pine text-white">
+                                    <div className="w-full h-full grid place-items-center text-2xl md:text-3xl font-display bg-brand-soft text-brand-bronze">
                                         {(user?.name || 'U')[0].toUpperCase()}
                                     </div>
                                 )}
@@ -236,7 +236,7 @@ export default function ProfilePage() {
                     {tab === 'password' && (
                         <form onSubmit={handleChangePassword} className="space-y-5">
                             {firstPassword && (
-                                <div className="flex gap-3 rounded-xl border border-pine/20 bg-[#edf5f0] text-[#204c40] p-3 sm:p-4 text-sm leading-relaxed">
+                                <div className="flex gap-3 rounded-xl border border-brand-gold/30 bg-amber-50 text-brand-bronze p-3 sm:p-4 text-sm leading-relaxed">
                                     <Info size={18} className="shrink-0 mt-0.5" />
                                     <p>You sign in with Google. To add email sign-in, set a password and confirm your Google account when prompted.</p>
                                 </div>
