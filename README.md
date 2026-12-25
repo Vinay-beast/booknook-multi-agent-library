@@ -85,3 +85,27 @@ The live checks exit with a nonzero status if any provider fails. They do not re
 Groq powers recommendations, shopping, support and book identification. Image search also needs Azure Document Intelligence. Indexing requires Azure Blob Storage, Document Intelligence and Azure AI Search. Gemini generates summaries. Optional model overrides are `GROQ_MODEL` and `GEMINI_MODEL`.
 
 The client caches up to 12 catalog responses for 15 seconds and clears them on writes and account changes. The summary service checks book access on every request and keeps up to 100 results in memory for 10 minutes. The reader's refresh button requests a fresh summary.
+
+## Checkout and background processing
+
+Use Node 22.16 or newer in the Node 22 series. React imports the pricing module from
+`backend/pricing.mjs`. Build from a checkout containing both folders. Deploy the backend
+before publishing the matching React build. Startup on Neon or local PostgreSQL
+applies pending migrations from `backend/db/init.js`. The database role needs permission
+to create the migration table and add the columns and indexes in `002-jobs.sql`.
+
+- Checkout confirms purchases, rental terms and gift recipients separately. Prices
+  round to paise per unit. A 30-day rental costs 35% and a 60-day rental costs 50%.
+  COD adds INR 10 for purchases. A retry of the same checkout in the open page
+  reuses its reservation.
+- Configure `RAZORPAY_WEBHOOK_SECRET` in the backend to receive signed capture and
+  failure events. The normal checkout verification route also confirms captures.
+  Order activity triggers cleanup. Unlinked reservations expire after 30 minutes.
+  After 24 hours, linked reservations require a provider check before release.
+  Late captures enter payment review. Admin cleanup retains linked records.
+- Confirmations use `AZURE_LOGIC_APP_URL` after payment or COD confirmation.
+  Delivery may retry up to five attempts. Deduplicate on the `Idempotency-Key` header
+  in the receiving workflow. PDF indexing retries transient failures up to three
+  attempts. Refresh the admin Books tab to see the current indexing status.
+  The backend checks for work at startup and on relevant requests. Jobs can be
+  delayed while the host sleeps.

@@ -51,7 +51,7 @@ export default function SupportPage() {
         setLoading(true);
         try {
             const res = await processResolutionQuery(token, msg);
-            const reply = res?.response || res?.resolution || res?.message || "I've logged your issue. Our team will look into it within 24 hours.";
+            const reply = res?.response || res?.resolution || res?.message || "Please try again or check Payment Issues.";
             const action = res?.showActionButton
                 ? { type: res.actionType, label: res.actionButtonText, orderId: res.failedOrders?.[0]?.id }
                 : null;
@@ -64,9 +64,12 @@ export default function SupportPage() {
     async function handleResolve(orderId) {
         setResolving(orderId);
         try {
-            await resolvePayment(token, orderId);
-            toast.success('Payment issue resolved');
-            loadIssues();
+            const result = await resolvePayment(token, orderId);
+            if (result.resolved || result.already_resolved) toast.success(result.message || 'Payment confirmed');
+            else toast(result.message || 'Payment review requested');
+            if (tab === 'issues') await loadIssues();
+            else setMessages(m => [...m.map(item => item.action?.orderId === orderId ? { ...item, action: null } : item),
+                { role: 'bot', text: result.message }]);
         } catch (e) { toast.error(e.message || 'Failed to resolve'); }
         finally { setResolving(null); }
     }
@@ -76,8 +79,8 @@ export default function SupportPage() {
         try {
             await simulatePaymentFailure(token);
             toast.success('Payment failure simulated — check Issues tab');
-            setTab('issues');
-            loadIssues();
+            if (tab === 'issues') await loadIssues();
+            else setTab('issues');
         } catch (e) { toast.error(e.message || 'Simulation failed'); }
         finally { setSimulating(false); }
     }
@@ -148,7 +151,7 @@ export default function SupportPage() {
                                             ? { background: 'rgba(160,120,48,0.12)', color: '#1a1208', borderRadius: '12px 0 12px 12px' }
                                             : { background: '#f5f0e8', color: '#2a1f14', borderRadius: '0 12px 12px 12px' }}
                                     >
-                                        <span dangerouslySetInnerHTML={{ __html: m.text }} />
+                                        <span className="whitespace-pre-line">{m.text}</span>
                                         {m.action && (
                                             <button
                                                 onClick={async () => {
@@ -278,18 +281,18 @@ export default function SupportPage() {
                                     <div key={issue.id || i} className="p-3 rounded-xl" style={{ background: '#faf8f4', border: '1px solid rgba(0,0,0,0.07)' }}>
                                         <div className="flex items-start justify-between gap-2">
                                             <div className="min-w-0">
-                                                <p className="text-xs font-medium truncate" style={{ color: '#1a1208' }}>Order #{issue.user_order_number || issue.order_id || issue.id}</p>
-                                                <p className="text-xs mt-0.5 truncate" style={{ color: '#8a7560' }}>{issue.description || issue.reason || 'Payment failure'}</p>
-                                                <p className="text-xs font-medium mt-1 capitalize" style={{ color: statusColor(issue.status) }}>{issue.status || 'pending'}</p>
+                                                <p className="text-xs font-medium truncate" style={{ color: '#1a1208' }}>Payment reference #{issue.id}</p>
+                                                <p className="text-xs mt-0.5 truncate" style={{ color: '#8a7560' }}>{issue.book_titles || 'Payment issue'}</p>
+                                                <p className="text-xs font-medium mt-1 capitalize" style={{ color: statusColor(issue.payment_status) }}>{issue.review_requested_at ? 'Review requested' : issue.payment_status}</p>
                                             </div>
-                                            {issue.status !== 'resolved' && (
+                                            {!issue.review_requested_at && (
                                                 <button
                                                     onClick={() => handleResolve(issue.order_id || issue.id)}
                                                     disabled={resolving === (issue.order_id || issue.id)}
                                                     className="text-xs px-2 py-1 rounded-lg flex-shrink-0 transition hover:opacity-80 disabled:opacity-60"
                                                     style={{ background: 'rgba(22,163,74,0.10)', color: '#16a34a', border: '1px solid rgba(22,163,74,0.22)' }}
                                                 >
-                                                    {resolving === (issue.order_id || issue.id) ? '⏳ Resolving…' : 'Resolve'}
+                                                    {resolving === (issue.order_id || issue.id) ? '⏳ Resolving…' : issue.is_demo ? 'Resolve demo' : 'Request review'}
                                                 </button>
                                             )}
                                         </div>

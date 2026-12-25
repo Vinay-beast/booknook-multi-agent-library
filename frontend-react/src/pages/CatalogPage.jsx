@@ -1,5 +1,5 @@
 import useRatings from '../hooks/useRatings';
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Search, X, Filter, ChevronDown, SlidersHorizontal, Bot, Sparkles } from 'lucide-react';
 import useStore from '../store/useStore';
 import { getBooks, searchBooks } from '../lib/api';
@@ -34,7 +34,8 @@ export default function CatalogPage() {
         const controller = new AbortController();
         const { signal } = controller;
         setLoading(true);
-        const pending = search ? searchBooks(search, page, PAGE_SIZE, signal) : getBooks(page, PAGE_SIZE, signal);
+    const pending = search ? searchBooks(search, page, PAGE_SIZE, signal, sortBy)
+      : getBooks(page, PAGE_SIZE, signal, false, sortBy);
         pending.then(res => {
             if (signal.aborted) return;
             setBooks(res.books || []);
@@ -43,14 +44,8 @@ export default function CatalogPage() {
             if (!signal.aborted) { setBooks([]); setTotal(0); }
         }).finally(() => { if (!signal.aborted) setLoading(false); });
         return () => controller.abort();
-    }, [search, page]);
+    }, [search, page, sortBy]);
 
-    const sorted = useMemo(() => [...books].sort((a, b) => {
-        if (sortBy === 'price_asc') return a.price - b.price;
-        if (sortBy === 'price_desc') return b.price - a.price;
-        if (sortBy === 'title') return a.title.localeCompare(b.title);
-        return 0;
-    }), [books, sortBy]);
 
     return (
         <div className="max-w-7xl mx-auto px-4 py-8">
@@ -82,7 +77,7 @@ export default function CatalogPage() {
                     <div className="relative">
                         <select
                             value={sortBy}
-                            onChange={e => setSortBy(e.target.value)}
+                            onChange={e => { setSortBy(e.target.value); setPage(1); }}
                             className="appearance-none rounded-lg pl-3 pr-8 py-2 text-sm cursor-pointer focus:outline-none transition"
                             style={{ fontFamily: 'Inter, sans-serif', background: '#faf8f4', border: '1px solid rgba(160,120,48,0.28)', color: '#2a1f14' }}
                             onFocus={e => e.target.style.borderColor = '#a07830'}
@@ -123,7 +118,7 @@ export default function CatalogPage() {
                         <div key={i} className="skeleton aspect-[2/3]" />
                     ))}
                 </div>
-            ) : sorted.length === 0 ? (
+            ) : books.length === 0 ? (
                 <div className="text-center py-24">
                     <Search className="w-12 h-12 text-white/10 mx-auto mb-3" />
                     <p className="text-muted">No books found{query ? ` for "${query}"` : ''}</p>
@@ -131,7 +126,7 @@ export default function CatalogPage() {
                 </div>
             ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
-                    {sorted.map(book => (
+                    {books.map(book => (
                         <BookCard key={book.id} book={book} rating={ratings[book.id]?.avgRating} catalogMode />
                     ))}
                 </div>

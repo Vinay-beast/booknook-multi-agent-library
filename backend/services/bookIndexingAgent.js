@@ -131,12 +131,12 @@ class BookIndexingAgent {
     // ========================================
     // AGENT 2: OCR AGENT - Extracts text from PDF
     // ========================================
-    async extractTextFromPDF(pdfUrl, bookName) {
+    async extractTextFromPDF(pdfUrl, bookName, cloudOnly = false) {
         trace(`\n🖼️ OCR AGENT: Extracting text from "${bookName}"...`);
 
         try {
             // Text PDFs can be indexed even when cloud OCR is unavailable.
-            try {
+            if (!cloudOnly) try {
                 const response = await fetch(pdfUrl, { signal: AbortSignal.timeout(20000) });
                 if (response.ok) {
                     const pages = await require('./catalogIndex').extractPages(await response.arrayBuffer());

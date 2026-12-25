@@ -16,6 +16,7 @@ export default defineConfig(({ mode }) => ({
         },
     },
     server: {
+    fs: { allow: ['.', '../backend/pricing.mjs'] },
         port: 3000,
         proxy: {
             '/api': {

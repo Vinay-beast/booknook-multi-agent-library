@@ -34,7 +34,7 @@ router.post('/claim/:giftId', auth, async (req, res) => {
         }
 
         const [r] = await pool.query(
-            `UPDATE gifts SET recipient_user_id = ?, read_at = NOW() WHERE id = ? AND read_at IS NULL`,
+            `UPDATE gifts SET recipient_user_id = ?, read_at = NOW() WHERE id = ? AND recipient_user_id IS NULL`,
             [req.user.id, giftId]
         );
 
@@ -86,8 +86,8 @@ router.get('/mine', auth, async (req, res) => {
          JOIN books b ON b.id = g.book_id
          JOIN orders o ON o.id = g.order_id
          JOIN users u ON u.id = o.user_id
-        WHERE g.recipient_user_id = ?
-           OR g.recipient_email = ?
+        WHERE (g.recipient_user_id = ? OR g.recipient_email = ?)
+          AND o.payment_status='completed'
         ORDER BY g.created_at DESC`,
             [req.user.id, req.user.email]
         );

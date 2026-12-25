@@ -36,7 +36,7 @@ router.post('/:bookId/content', auth, adminAuth, upload.single('content'), async
         }
 
         // Check if book exists
-        const [books] = await pool.query('SELECT * FROM books WHERE id = ?', [bookId]);
+        const [books] = await pool.query('SELECT id FROM books WHERE id = ?', [bookId]);
         if (books.length === 0) {
             return res.status(404).json({ message: 'Book not found' });
         }
@@ -56,17 +56,13 @@ router.post('/:bookId/content', auth, adminAuth, upload.single('content'), async
         );
 
         // Update book with content URL
-        await pool.query(
-            'UPDATE books SET content_url = ?, content_type = ?, page_count = ? WHERE id = ?',
-            [contentUrl, contentType, parseInt(page_count) || 0, bookId]
-        );
-
-        await pool.query('DELETE FROM book_pages WHERE book_id = ?', [bookId]);
-        if (contentType === 'pdf') {
-            require('../services/catalogIndex').indexUpload(books[0], contentUrl, req.file.buffer)
-                .then(result => console.log('Catalog indexing', bookId, result.pages, 'pages, Azure:', result.azure))
-                .catch(err => console.error('Page indexing failed', err.code || err.name));
-        }
+        await pool.query(`WITH changed AS (
+            UPDATE books SET content_url=?,content_type=?,page_count=?,index_attempts=0,
+                index_status=CASE WHEN ?::text='pdf' THEN 'queued' END,
+                index_after=CASE WHEN ?::text='pdf' THEN now() END WHERE id=? RETURNING id
+            ) DELETE FROM book_pages USING changed WHERE book_id=changed.id`,
+            [contentUrl, contentType, parseInt(page_count) || 0, contentType, contentType, bookId]);
+        if (contentType === 'pdf') require('../jobs/background').useUpload(contentUrl, req.file.buffer);
         res.json({
             message: 'Book content uploaded successfully',
             contentUrl,
@@ -90,7 +86,7 @@ router.post('/:bookId/cover', auth, adminAuth, upload.single('cover'), async (re
         }
 
         // Check if book exists
-        const [books] = await pool.query('SELECT * FROM books WHERE id = ?', [bookId]);
+        const [books] = await pool.query('SELECT id FROM books WHERE id = ?', [bookId]);
         if (books.length === 0) {
             return res.status(404).json({ message: 'Book not found' });
         }
@@ -131,7 +127,7 @@ router.post('/:bookId/sample', auth, adminAuth, upload.single('sample'), async (
         }
 
         // Check if book exists
-        const [books] = await pool.query('SELECT * FROM books WHERE id = ?', [bookId]);
+        const [books] = await pool.query('SELECT id FROM books WHERE id = ?', [bookId]);
         if (books.length === 0) {
             return res.status(404).json({ message: 'Book not found' });
         }
@@ -173,59 +169,7 @@ router.get('/:bookId/read', auth, async (req, res) => {
         const { bookId } = req.params;
         const userId = req.user.id;
 
-        console.log(`Book reading access requested: bookId=${bookId}, userId=${userId}`);
-
-        // Check if user has access to this book (purchased, rented, or received as gift)
-        const [orders] = await pool.query(`
-            SELECT o.*, oi.book_id, b.title, b.content_url, b.content_type, b.page_count, o.mode, o.rental_end
-            FROM orders o
-            JOIN order_items oi ON o.id = oi.order_id
-            JOIN books b ON oi.book_id = b.id
-            WHERE oi.book_id = ? AND o.user_id = ? AND o.payment_status = 'completed'
-            ORDER BY o.created_at DESC
-            LIMIT 1
-        `, [bookId, userId]);
-
-        // ✅ Also check if user received this book as a gift
-        const [gifts] = await pool.query(`
-            SELECT g.*, b.title, b.content_url, b.content_type, b.page_count, 'gift' as mode, NULL as rental_end
-            FROM gifts g
-            JOIN books b ON b.id = g.book_id
-            WHERE g.book_id = ? AND g.recipient_user_id = ?
-            ORDER BY g.created_at DESC
-            LIMIT 1
-        `, [bookId, userId]);
-
-        console.log(`Orders found: ${orders.length}, Gifts found: ${gifts.length}`);
-
-        // 🔍 DEBUG: Log raw results
-        if (gifts.length > 0) {
-            console.log(`Gift data:`, gifts[0]);
-        }
-        if (orders.length > 0) {
-            console.log(`Order data:`, orders[0]);
-        }
-
-        // Combine results - prioritize orders, then gifts
-        const access = orders.length > 0 ? orders[0] : (gifts.length > 0 ? gifts[0] : null);
-
-        if (access && orders.length > 0) {
-            console.log(`✅ Access granted via ORDER:`, {
-                orderId: access.id,
-                bookTitle: access.title,
-                hasContentUrl: !!access.content_url,
-                contentType: access.content_type,
-                mode: access.mode,
-                rentalEnd: access.rental_end
-            });
-        } else if (access && gifts.length > 0) {
-            console.log(`✅ Access granted via GIFT:`, {
-                giftId: access.id,
-                bookTitle: access.title,
-                hasContentUrl: !!access.content_url,
-                contentType: access.content_type
-            });
-        }
+        const access = await require('../services/bookAccess')(bookId, userId);
 
         if (!access) {
             console.log(`❌ ACCESS DENIED: No orders or gifts found for userId=${userId}, bookId=${bookId}`);

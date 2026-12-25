@@ -17,13 +17,13 @@ const razorpay = new Razorpay({
  */
 router.post('/create-order', auth, async (req, res) => {
     try {
-        const { amount, currency = 'INR', orderId, customerInfo } = req.body;
+        const { orderId } = req.body;
 
         // Validate required fields
-        if (!amount || !orderId) {
+        if (!orderId) {
             return res.status(400).json({
                 success: false,
-                message: 'Amount and order ID are required'
+                message: 'Order ID is required'
             });
         }
 
@@ -41,11 +41,15 @@ router.post('/create-order', auth, async (req, res) => {
         }
 
         const order = orderDetails[0];
-
+        if (!['pending', 'failed'].includes(order.payment_status)) return res.status(409).json({ message: 'Order is no longer pending' });
+        const amount = Math.round(Number(order.total) * 100);
+        if (order.razorpay_order_id) return res.json({
+            success: true, orderId: order.razorpay_order_id, amount, currency: 'INR', key: process.env.RAZORPAY_KEY_ID
+        });
         // Create Razorpay order
         const razorpayOrder = await razorpay.orders.create({
-            amount: Math.round(amount * 100), // Convert to paise
-            currency: currency,
+            amount,
+            currency: 'INR',
             receipt: `order_${orderId}_${Date.now()}`,
             notes: {
                 booknook_order_id: orderId,
@@ -55,10 +59,10 @@ router.post('/create-order', auth, async (req, res) => {
         });
 
         // Store Razorpay order ID in database
-        await pool.query(
-            'UPDATE orders SET razorpay_order_id = ? WHERE id = ?',
-            [razorpayOrder.id, orderId]
-        );
+        const [saved] = await pool.query(
+            `UPDATE orders SET razorpay_order_id = ? WHERE id = ? AND payment_status='pending'
+             AND razorpay_order_id IS NULL`, [razorpayOrder.id, orderId]);
+        if (!saved.affectedRows) return res.status(409).json({ message: 'Order changed. Refresh checkout.' });
 
         res.json({
             success: true,
@@ -105,12 +109,6 @@ router.post('/verify', auth, async (req, res) => {
             .digest('hex');
 
         if (razorpay_signature !== expectedSign) {
-            // ✅ Mark order as failed on signature mismatch
-            await pool.query(
-                `UPDATE orders SET payment_status = 'failed', updated_at = NOW() 
-                 WHERE razorpay_order_id = ? AND user_id = ?`,
-                [razorpay_order_id, req.user.id]
-            );
             return res.status(400).json({
                 success: false,
                 message: 'Invalid payment signature'
@@ -122,55 +120,16 @@ router.post('/verify', auth, async (req, res) => {
 
         // ✅ Check if payment was actually captured/successful
         if (payment.status !== 'captured') {
-            // Mark order as failed if payment wasn't captured
-            await pool.query(
-                `UPDATE orders SET payment_status = 'failed', updated_at = NOW() 
-                 WHERE razorpay_order_id = ? AND user_id = ?`,
-                [razorpay_order_id, req.user.id]
-            );
             return res.status(400).json({
                 success: false,
                 message: `Payment ${payment.status}. Please try again.`
             });
         }
 
-        // ✅ Payment successful - Update order status in database
-        await pool.query(`
-            UPDATE orders 
-            SET 
-                payment_status = 'completed',
-                razorpay_payment_id = ?,
-                razorpay_signature = ?,
-                payment_method = 'razorpay',
-                updated_at = NOW()
-            WHERE razorpay_order_id = ? AND user_id = ?
-        `, [razorpay_payment_id, razorpay_signature, razorpay_order_id, req.user.id]);
-
-        // Get updated order details
-        const [updatedOrder] = await pool.query(
-            'SELECT * FROM orders WHERE razorpay_order_id = ? AND user_id = ?',
-            [razorpay_order_id, req.user.id]
-        );
-
-        if (updatedOrder.length) {
-            const order = updatedOrder[0];
-
-            // Update order status based on mode
-            let newStatus = 'Pending';
-            if (order.mode === 'buy') {
-                newStatus = 'Pending'; // Will be updated to Delivered when delivery_eta passes
-            } else if (order.mode === 'rent') {
-                newStatus = 'Active';
-            } else if (order.mode === 'gift') {
-                newStatus = 'Delivered'; // Digital gifts are instantly delivered
-            }
-
-            await pool.query(
-                'UPDATE orders SET status = ? WHERE id = ?',
-                [newStatus, order.id]
-            );
+        if (payment.order_id !== razorpay_order_id ||
+            !await recordCapture(payment, req.user.id, razorpay_signature)) {
+            return res.status(409).json({ message: 'Payment requires reconciliation. Contact support before retrying.' });
         }
-
         res.json({
             success: true,
             message: 'Payment verified successfully',
@@ -201,10 +160,11 @@ router.post('/webhook', async (req, res) => {
         const webhookSignature = req.headers['x-razorpay-signature'];
         const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
 
-        if (webhookSecret) {
+        if (!webhookSecret) return res.sendStatus(503);
+        {
             const expectedSignature = crypto
                 .createHmac('sha256', webhookSecret)
-                .update(JSON.stringify(req.body))
+                .update(req.rawBody)
                 .digest('hex');
 
             if (webhookSignature !== expectedSignature) {
@@ -234,29 +194,64 @@ router.post('/webhook', async (req, res) => {
     }
 });
 
-async function handlePaymentCaptured(payment) {
+// Serialise checkout callbacks, webhook deliveries and background reconciliation.
+async function recordCapture(payment, userId = null, signature = null) {
+    if (payment.currency !== 'INR' || payment.status !== 'captured') return false;
+    const conn = await pool.getConnection();
     try {
-        await pool.query(
-            "UPDATE orders SET payment_status = 'captured' WHERE razorpay_payment_id = ?",
-            [payment.id]
-        );
-        console.log('Payment captured for payment ID:', payment.id);
+        await conn.beginTransaction();
+        const [rows] = await conn.query(`SELECT * FROM orders WHERE razorpay_order_id=?
+            AND total*100=? AND (?::int IS NULL OR user_id=?) FOR UPDATE`,
+            [payment.order_id, payment.amount, userId, userId]);
+        const order = rows[0];
+        if (!order || order.payment_status === 'completed') {
+            await conn.rollback();
+            return !!order && order.razorpay_payment_id === payment.id;
+        }
+        if (['expired','review'].includes(order.payment_status)) {
+            await conn.query("UPDATE orders SET payment_status='review', razorpay_payment_id=? WHERE id=?", [payment.id, order.id]);
+            await conn.commit();
+            return false;
+        }
+        if (order.mode === 'gift') {
+            await conn.query(`INSERT INTO gifts(order_id,book_id,quantity,recipient_email,claim_token,recipient_user_id)
+                SELECT oi.order_id,oi.book_id,oi.quantity,?,gen_random_uuid()::text,u.id
+                FROM order_items oi LEFT JOIN users u ON u.email=?
+                WHERE oi.order_id=? AND NOT EXISTS (SELECT 1 FROM gifts WHERE order_id=oi.order_id)`,
+                [order.gift_email, order.gift_email, order.id]);
+        }
+        await conn.query(`UPDATE orders SET payment_status='completed', razorpay_payment_id=?,
+            razorpay_signature=?, payment_method='razorpay', updated_at=now(), notify_at=now(),
+            status=CASE mode WHEN 'rent' THEN 'Active' WHEN 'gift' THEN 'Delivered' ELSE status END,
+            rental_end=CASE WHEN mode='rent' THEN now()+rental_duration * interval '1 day' ELSE rental_end END
+            WHERE id=?`, [payment.id, signature, order.id]);
+        await conn.commit();
+        setImmediate(() => {
+            require('./recommendations').invalidate();
+            require('../jobs/background').wake(true);
+        });
+        return true;
     } catch (error) {
-        console.error('Error handling payment captured:', error);
-    }
+        await conn.rollback();
+        throw error;
+    } finally { conn.release(); }
+}
+
+async function handlePaymentCaptured(payment) {
+    if (!await recordCapture(payment)) console.warn('Payment requires reconciliation');
 }
 
 async function handlePaymentFailed(payment) {
-    try {
-        await pool.query(
-            "UPDATE orders SET payment_status = 'failed' WHERE razorpay_payment_id = ?",
-            [payment.id]
-        );
-        console.log('Payment failed for payment ID:', payment.id);
-    } catch (error) {
-        console.error('Error handling payment failed:', error);
-    }
+    await pool.query(`UPDATE orders SET payment_status='failed', updated_at=now()
+        WHERE razorpay_order_id=? AND payment_status='pending'`, [payment.order_id]);
 }
+
+router.reconcile = async order => {
+    const { items } = await razorpay.orders.fetchPayments(order.razorpay_order_id);
+    const paid = items.find(p => p.status === 'captured');
+    if (paid) await recordCapture(paid);
+    return !paid && items.every(p => p.status === 'failed');
+};
 
 /**
  * GET /api/payments/status/:orderId

@@ -62,6 +62,21 @@ export default function ReaderModal() {
     const [showSummary, setShowSummary] = useState(false);
     const [blurred, setBlurred] = useState(false);
     const [bookTitle, setBookTitle] = useState('');
+    const readerRef = useRef(null);
+    useEffect(() => {
+        const sync = () => setFullscreen(!!readerRef.current && document.fullscreenElement === readerRef.current);
+        sync();
+        document.addEventListener('fullscreenchange', sync);
+        return () => document.removeEventListener('fullscreenchange', sync);
+    }, [readerBookId]);
+
+    async function toggleFullscreen() {
+        try {
+            if (document.fullscreenElement === readerRef.current) await document.exitFullscreen();
+            else await readerRef.current.requestFullscreen();
+        } catch { toast.error('Fullscreen is unavailable in this browser.'); }
+    }
+
     const canvasRef = useRef(null);
     const pdfRef = useRef(null);
     const pendingSave = useRef(null);
@@ -182,7 +197,7 @@ export default function ReaderModal() {
             if (!readerBookId) return;
             if (e.key === 'ArrowRight' || e.key === 'ArrowDown') goPage(currentPage + 1);
             if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') goPage(currentPage - 1);
-            if (e.key === 'Escape') closeReader();
+            if (e.key === 'Escape' && !document.fullscreenElement) closeReader();
         }
         document.addEventListener('keydown', h);
         return () => document.removeEventListener('keydown', h);
@@ -192,7 +207,7 @@ export default function ReaderModal() {
 
     return (
         <div
-            className={`fixed inset-0 z-50 bg-brand-dark flex flex-col ${fullscreen ? '' : ''}`}
+            ref={readerRef} className="fixed inset-0 z-50 bg-brand-dark flex flex-col"
             onCopy={e => e.preventDefault()}
             onCut={e => e.preventDefault()}
         >
@@ -213,7 +228,7 @@ export default function ReaderModal() {
                     <button onClick={handleSummary} disabled={summaryLoading} className="pdf-reader-ctrl" title="AI Summary for current page">
                         <Cpu className={`w-4 h-4 ${summaryLoading ? 'animate-pulse text-brand-gold' : ''}`} />
                     </button>
-                    <button onClick={() => setFullscreen(v => !v)} className="pdf-reader-ctrl" title="Fullscreen">
+                    <button onClick={toggleFullscreen} className="pdf-reader-ctrl" title="Fullscreen">
                         {fullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
                     </button>
                     <button onClick={closeReader} className="pdf-reader-ctrl text-red-400"><X className="w-4 h-4" /></button>

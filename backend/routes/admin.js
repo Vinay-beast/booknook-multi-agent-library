@@ -7,6 +7,42 @@ const { v4: uuidv4 } = require('uuid');
 
 router.use(auth, adminOnly);
 
+// Lists use compact projections. Existing detail endpoints keep their full response.
+router.get('/page/:kind', async (req, res, next) => {
+    const { kind } = req.params;
+    const limit = Math.max(1, Math.min(50, Number.parseInt(req.query.limit) || 25));
+    const page = Math.max(1, Number.parseInt(req.query.page) || 1);
+    const params = [limit, (page - 1) * limit];
+    let sql;
+    if (kind === 'orders') {
+        const status = req.query.status || 'all';
+        params.push('%' + (req.query.search || '') + '%', status);
+        sql = `SELECT o.id,o.total,o.status,o.created_at,o.payment_status,o.review_requested_at,u.name AS user_name,u.email,
+            count(*) OVER()::int AS matches FROM orders o JOIN users u ON u.id=o.user_id
+            WHERE (o.id::text LIKE $3 OR u.name ILIKE $3 OR u.email ILIKE $3)
+            AND ($4='all' OR ($4='review' AND o.review_requested_at IS NOT NULL AND o.payment_status <> 'completed') OR ($4='paid' AND coalesce(o.payment_status,'completed')='completed') OR o.status=$4)
+            ORDER BY o.created_at DESC,o.id DESC`;
+    } else if (kind === 'users') {
+        params.push('%' + (req.query.search || '') + '%');
+        sql = `SELECT u.id,u.name,u.email,u.phone,u.is_admin,u.created_at,u.profile_pic,u.bio,
+            (SELECT count(*) FROM addresses a WHERE a.user_id=u.id) AS addresses_count,
+            count(*) OVER()::int AS matches FROM users u WHERE name ILIKE $3 OR email ILIKE $3 ORDER BY u.id DESC`;
+    } else if (kind === 'books') {
+        sql = `SELECT id,title,author,price,stock,description,image_url,cover,category,index_status,
+            count(*) OVER()::int AS matches FROM books ORDER BY created_at DESC,id`;
+    } else return res.sendStatus(404);
+    try {
+        const [items] = await pool.query(sql + ' LIMIT $1 OFFSET $2', params);
+        res.json({ items, total: items[0]?.matches || 0 });
+    } catch (error) { next(error); }
+});
+
+router.get('/imported', async (req, res, next) => {
+    try {
+        const [rows] = await pool.query('SELECT google_books_id FROM books WHERE google_books_id IS NOT NULL');
+        res.json(rows.map(row => row.google_books_id));
+    } catch (error) { next(error); }
+});
 // Checks send only synthetic prompts and never expose provider credentials.
 let activeCheck;
 router.post('/services/check', async (req, res, next) => {
@@ -117,9 +153,9 @@ router.post('/books', async (req, res) => {
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())`;
         const params = [id, title, author, price, stock, description, image_url, cover];
 
-        await pool.query(sql, params);
-        const [rows] = await pool.query('SELECT * FROM books WHERE id = ?', [id]);
-        res.json({ success: true, book: rows[0] });
+        const [result] = await pool.query(sql + ' RETURNING *', params);
+        if (!result.rows.length) return res.status(404).json({ message: 'Book not found' });
+        res.json({ success: true, book: result.rows[0] });
     } catch (err) {
         console.error('Admin create book failed:', err);
         res.status(500).json({ error: err.message || 'create book failed' });
@@ -143,9 +179,9 @@ router.put('/books/:id', async (req, res) => {
         if (!updates.length) return res.status(400).json({ error: 'No valid fields to update' });
         params.push(id);
         const sql = `UPDATE books SET ${updates.join(', ')} WHERE id = ?`;
-        await pool.query(sql, params);
-        const [rows] = await pool.query('SELECT * FROM books WHERE id = ?', [id]);
-        res.json({ success: true, book: rows[0] });
+        const [result] = await pool.query(sql + ' RETURNING *', params);
+        if (!result.rows.length) return res.status(404).json({ message: 'Book not found' });
+        res.json({ success: true, book: result.rows[0] });
     } catch (err) {
         console.error('Admin update book failed:', err);
         res.status(500).json({ error: err.message || 'update failed' });
@@ -168,52 +204,16 @@ router.delete('/books/:id', async (req, res) => {
 
 /**
  * DELETE /api/admin/orders/unpaid
- * Delete all orders where payment_status is 'pending' or 'failed' (never paid).
+ * Clean up expired unlinked reservations and failed demo orders.
  * Restores book stock for buy-mode orders.
  */
 router.delete('/orders/unpaid', async (req, res) => {
-    const conn = await pool.getConnection();
     try {
-        await conn.beginTransaction();
-
-        // Find all unpaid buy-mode orders so we can restore stock
-        const [unpaidBuy] = await conn.query(
-            `SELECT o.id, oi.book_id, oi.quantity
-             FROM orders o
-             JOIN order_items oi ON oi.order_id = o.id
-             WHERE o.payment_status IN ('pending', 'failed')
-               AND o.mode = 'buy'`
-        );
-
-        // Restore stock for each item
-        for (const row of unpaidBuy) {
-            await conn.query(
-                'UPDATE books SET stock = stock + ? WHERE id = ?',
-                [row.quantity, row.book_id]
-            );
-        }
-
-        // Delete order_items first (FK), then the orders
-        const [unpaidOrders] = await conn.query(
-            `SELECT id FROM orders WHERE payment_status IN ('pending', 'failed')`
-        );
-        const ids = unpaidOrders.map(o => o.id);
-
-        let deleted = 0;
-        if (ids.length) {
-            await conn.query(`DELETE FROM order_items WHERE order_id IN (${ids.map(() => '?').join(',')})`, ids);
-            const [result] = await conn.query(`DELETE FROM orders WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
-            deleted = result.affectedRows;
-        }
-
-        await conn.commit();
+        const deleted = await require('../jobs/orderMaintenance').cleanup(true);
         res.json({ success: true, deleted });
-    } catch (e) {
-        await conn.rollback();
-        console.error('Delete unpaid orders failed:', e);
-        res.status(500).json({ message: 'Server error' });
-    } finally {
-        conn.release();
+    } catch (error) {
+        console.error('Order cleanup failed', error.code);
+        res.status(500).json({ message: 'Order cleanup failed' });
     }
 });
 
@@ -244,43 +244,26 @@ router.put('/orders/:id/status', async (req, res) => {
  */
 router.get('/stats', async (req, res) => {
     try {
-        const [revenueRows] = await pool.query(`
-            SELECT DATE(created_at) as day, SUM(total) as revenue, COUNT(*) as count
-            FROM orders
-            WHERE created_at >= NOW() - INTERVAL '7 days'
-              AND payment_status = 'completed'
-            GROUP BY DATE(created_at)
-            ORDER BY day ASC
-        `);
-        const [paymentRows] = await pool.query(`
-            SELECT COALESCE(payment_status, 'unknown') as status, COUNT(*) as count
-            FROM orders
-            GROUP BY payment_status
-        `);
-        const [topBooksRows] = await pool.query(`
-            SELECT b.title, b.author, SUM(oi.quantity) as total_sold
-            FROM books b
-            JOIN order_items oi ON b.id = oi.book_id
-            JOIN orders o ON oi.order_id = o.id
-            WHERE o.payment_status = 'completed'
-            GROUP BY b.id
-            ORDER BY total_sold DESC
-            LIMIT 5
-        `);
-        const [lowStockRows] = await pool.query(`
-            SELECT id, title, author, stock
-            FROM books
-            WHERE stock <= 5
-            ORDER BY stock ASC
-            LIMIT 10
-        `);
-        const [newUsersRows] = await pool.query(`
-            SELECT id, name, email, created_at
-            FROM users
-            WHERE created_at >= NOW() - INTERVAL '7 days'
-            ORDER BY created_at DESC
-        `);
+        const [[revenueRows], [paymentRows], [topBooksRows], [lowStockRows], [newUsersRows], [byStatus], [[counts]]] =
+            await Promise.all([
+                pool.query(`SELECT DATE(created_at) AS day, SUM(total) AS revenue, COUNT(*) AS count
+                    FROM orders WHERE created_at>=now()-interval '7 days' AND payment_status='completed' AND NOT starts_with(coalesce(razorpay_payment_id,''),'pay_DEMO_')
+                    GROUP BY DATE(created_at) ORDER BY day`),
+                pool.query(`SELECT coalesce(payment_status,'unknown') AS status,count(*)::int AS count
+                    FROM orders GROUP BY payment_status`),
+                pool.query(`SELECT b.title,b.author,sum(oi.quantity) AS total_sold FROM books b
+                    JOIN order_items oi ON b.id=oi.book_id JOIN orders o ON oi.order_id=o.id
+                    WHERE o.payment_status='completed' AND NOT starts_with(coalesce(o.razorpay_payment_id,''),'pay_DEMO_') GROUP BY b.id ORDER BY total_sold DESC LIMIT 5`),
+                pool.query('SELECT id,title,author,stock FROM books WHERE stock<=5 ORDER BY stock LIMIT 10'),
+                pool.query(`SELECT id,name,email,created_at FROM users WHERE created_at>=now()-interval '7 days'
+                    ORDER BY created_at DESC`),
+                pool.query(`SELECT status,count(*)::int AS count,coalesce(sum(total) FILTER
+                    (WHERE payment_status='completed' AND NOT starts_with(coalesce(razorpay_payment_id,''),'pay_DEMO_')),0) AS total FROM orders GROUP BY status`),
+                pool.query(`SELECT count(*)::int AS books,count(*) FILTER (WHERE stock<=5)::int AS low,
+                    (SELECT count(*)::int FROM users) AS users FROM books`)
+            ]);
         res.json({
+            counts, byStatus,
             success: true,
             revenueLast7Days: revenueRows,
             paymentStatus: paymentRows,

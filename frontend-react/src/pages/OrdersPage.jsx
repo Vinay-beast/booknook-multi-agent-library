@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { Package, ChevronDown, ChevronUp, RefreshCw, BookOpen } from 'lucide-react';
 import useStore from '../store/useStore';
-import { getOrders, getBookById } from '../lib/api';
-import { money, formatDate, calcETA, dedupeOrders } from '../lib/utils';
+import { getOrderPage } from '../lib/api';
+import { money, formatDate, calcETA } from '../lib/utils';
 
 const STATUS_COLORS = {
     pending: 'bg-amber-100 text-amber-800 border border-amber-300',
@@ -14,7 +14,7 @@ const STATUS_COLORS = {
     cancelled: 'bg-red-100 text-red-800 border border-red-300',
 };
 
-function OrderCard({ order, displayNum, bookImages = {} }) {
+function OrderCard({ order, displayNum }) {
     const [expanded, setExpanded] = useState(false);
     const status = (order.status || 'pending').toLowerCase();
     const statusClass = STATUS_COLORS[status] || 'bg-black/[0.06] border border-black/10';
@@ -27,6 +27,7 @@ function OrderCard({ order, displayNum, bookImages = {} }) {
                 <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                         <span className="text-white font-semibold text-sm">Order #{displayNum}</span>
+                        <span className="text-xs text-muted">Ref #{order.id}</span>
                         <span className={`tag text-xs ${statusClass}`}>{status.replace(/_/g, ' ')}</span>
                     </div>
                     <p className="text-muted text-xs mt-1">{formatDate(order.created_at)} · {items.length} item{items.length !== 1 ? 's' : ''}</p>
@@ -70,13 +71,13 @@ function OrderCard({ order, displayNum, bookImages = {} }) {
                         {items.map((item, i) => (
                             <div key={i} className="flex gap-3 items-start">
                                 <div className="w-14 h-20 rounded-lg bg-brand-soft flex-shrink-0 overflow-hidden border border-black/[0.06]">
-                                    {(item.image_url || bookImages[item.book_id]) ? <img loading="lazy" decoding="async" src={item.image_url || bookImages[item.book_id]} alt="" className="w-full h-full object-cover" /> : <div className="w-full h-full flex items-center justify-center"><BookOpen className="w-4 h-4 text-brand-gold/30" /></div>}
+                                    {(item.image_url) ? <img loading="lazy" decoding="async" src={item.image_url} alt="" className="w-full h-full object-cover" /> : <div className="w-full h-full flex items-center justify-center"><BookOpen className="w-4 h-4 text-brand-gold/30" /></div>}
                                 </div>
                                 <div className="flex-1 min-w-0">
                                     <p className="text-sm text-white font-medium truncate">{item.title || item.book_title || (item.book_id ? `Book #${item.book_id}` : 'Book')}</p>
-                                    <p className="text-xs text-muted">{item.mode || item.purchase_type || 'Purchase'} × {item.qty || item.quantity || 1}</p>
+                                    <p className="text-xs text-muted">{item.mode || item.purchase_type || order.mode || 'Purchase'} × {item.qty || item.quantity || 1}</p>
                                 </div>
-                                <span className="text-sm text-white flex-shrink-0">{money(item.price || item.unit_price || 0)}</span>
+                                <span className="text-sm text-white flex-shrink-0">{money((item.price ?? item.unit_price ?? 0) * (item.qty || item.quantity || 1))}</span>
                             </div>
                         ))}
                     </div>
@@ -126,51 +127,34 @@ export default function OrdersPage() {
     const [orders, setOrders] = useState([]);
     const [loading, setLoading] = useState(true);
     const [filter, setFilter] = useState('all');
-    const [bookImages, setBookImages] = useState({});
 
-    async function loadOrders() {
+    const [page, setPage] = useState(1);
+    const [total, setTotal] = useState(0);
+    const [refresh, setRefresh] = useState(0);
+    useEffect(() => {
+        const controller = new AbortController();
+        const { signal } = controller;
         setLoading(true);
-        try {
-            const res = await getOrders(token);
-            const deduped = dedupeOrders(Array.isArray(res) ? res : (res?.orders || []));
-            setOrders(deduped);
-
-            // Only look up missing covers and bound simultaneous requests.
-            const allItems = deduped.flatMap(o => o.items || o.order_items || []);
-            const uniqueIds = [...new Set(allItems.filter(i => !i.image_url).map(i => i.book_id).filter(Boolean))];
-            if (uniqueIds.length > 0) {
-                const map = {};
-                const remaining = uniqueIds.values();
-                async function loadCovers() {
-                    for (const id of remaining) {
-                        const book = await getBookById(id).catch(() => null);
-                        if (book?.image_url) map[id] = book.image_url;
-                    }
-                }
-                await Promise.all(Array.from({ length: Math.min(4, uniqueIds.length) }, loadCovers));
-                setBookImages(map);
-            }
-        } catch { setOrders([]); }
-        finally { setLoading(false); }
-    }
-
-    useEffect(() => { loadOrders(); }, []);
+        getOrderPage(token, page, filter, signal).then(data => {
+            if (signal.aborted) return;
+            setOrders(data.orders);
+            setTotal(data.total);
+        }).catch(() => {
+            if (!signal.aborted) { setOrders([]); setTotal(0); }
+        }).finally(() => { if (!signal.aborted) setLoading(false); });
+        return () => controller.abort();
+    }, [token, page, filter, refresh]);
 
     const filters = ['all', 'pending', 'delivered', 'cancelled'];
-    // Sort newest-first so latest order shows at top
-    const sortedOrders = [...orders].sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
-    const total = sortedOrders.length;
-    const numberedOrders = sortedOrders.map((o, i) => ({ ...o, _displayNum: total - i }));
-    const filtered = filter === 'all' ? numberedOrders : numberedOrders.filter(o => (o.status || '').toLowerCase() === filter);
 
     return (
         <div className="max-w-3xl mx-auto px-4 py-8">
             <div className="flex items-center justify-between mb-6">
                 <div>
                     <h1 className="font-display text-3xl font-bold text-white">My Orders</h1>
-                    <p className="text-muted text-sm mt-1">{loading ? 'Loading...' : `${orders.length} order${orders.length !== 1 ? 's' : ''} total`}</p>
+                    <p className="text-muted text-sm mt-1">{loading ? 'Loading...' : `${total} order${orders.length !== 1 ? 's' : ''} total`}</p>
                 </div>
-                <button onClick={loadOrders} disabled={loading} className="p-2 rounded-lg text-white/50 hover:text-white hover:bg-white/5 transition disabled:opacity-40">
+                <button onClick={() => setRefresh(v => v + 1)} disabled={loading} className="p-2 rounded-lg text-white/50 hover:text-white hover:bg-white/5 transition disabled:opacity-40">
                     <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
                 </button>
             </div>
@@ -180,7 +164,7 @@ export default function OrdersPage() {
                 {filters.map(f => (
                     <button
                         key={f}
-                        onClick={() => setFilter(f)}
+                        onClick={() => { setPage(1); setFilter(f); }}
                         className={`flex-shrink-0 px-3 py-1.5 rounded-lg text-xs font-medium transition ${filter === f ? 'bg-brand-gold text-brand-dark' : 'text-muted hover:text-white hover:bg-white/5'}`}
                     >
                         {f.charAt(0).toUpperCase() + f.slice(1)}
@@ -192,16 +176,20 @@ export default function OrdersPage() {
                 <div className="space-y-3">
                     {[1, 2, 3].map(i => <div key={i} className="skeleton h-24 rounded-xl" />)}
                 </div>
-            ) : filtered.length === 0 ? (
+            ) : orders.length === 0 ? (
                 <div className="text-center py-20">
                     <Package className="w-12 h-12 text-white/10 mx-auto mb-3" />
                     <p className="text-muted">No {filter !== 'all' ? filter : ''} orders found</p>
                 </div>
             ) : (
                 <div className="space-y-3">
-                    {filtered.map(o => <OrderCard key={o.id || o.order_id} order={o} displayNum={o._displayNum} bookImages={bookImages} />)}
+                    {orders.map(o => <OrderCard key={o.id || o.order_id} order={o} displayNum={o.display_number} />)}
                 </div>
             )}
+            {(page > 1 || total > 20) && <div className="flex justify-between mt-4">
+                <button disabled={loading || page === 1} className="btn-secondary" onClick={() => setPage(page - 1)}>Previous</button>
+                <button disabled={loading || page * 20 >= total} className="btn-secondary" onClick={() => setPage(page + 1)}>Next</button>
+            </div>}
         </div>
     );
 }

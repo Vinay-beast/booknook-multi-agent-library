@@ -1,3 +1,4 @@
+import { Camera } from 'lucide-react';
 import React, { lazy, Suspense, useEffect } from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
 import useStore from './store/useStore';
@@ -58,17 +59,31 @@ function Overlays() {
     );
 }
 
+function Widgets() {
+    const chat = useStore(s => s.aiChatOpen);
+    const shopping = useStore(s => s.shoppingAgentOpen);
+    const [camera, setCamera] = React.useState(false);
+    const [visited, setVisited] = React.useState({ chat: false, shopping: false });
+    useEffect(() => {
+        if (chat || shopping) setVisited(v => ({ chat: v.chat || chat, shopping: v.shopping || shopping }));
+    }, [chat, shopping]);
+    return <>
+        {(chat || visited.chat) && <Suspense fallback={null}><AIChatWidget /></Suspense>}
+        {(shopping || visited.shopping) && <Suspense fallback={null}><ShoppingAgentWidget /></Suspense>}
+        {camera ? <Suspense fallback={null}><BookSearchWidget /></Suspense> :
+            <button title="Visual Book Search" onClick={() => setCamera(true)}
+                className="fixed top-20 right-6 z-40 w-12 h-12 bg-brand-soft border border-brand-gold/30 text-brand-gold rounded-full shadow-lg hover:bg-brand-gold/10 hover:border-brand-gold/60 transition flex items-center justify-center widget-btn">
+                <Camera className="w-5 h-5" />
+            </button>}
+    </>;
+}
 function AppShell({ children }) {
     return (
         <>
             <Navbar />
             <main className="min-h-screen bg-brand-dark pt-16">{children}</main>
             <Overlays />
-            <Suspense fallback={null}>
-                <AIChatWidget />
-                <ShoppingAgentWidget />
-                <BookSearchWidget />
-            </Suspense>
+            <Widgets />
         </>
     );
 }

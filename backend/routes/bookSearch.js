@@ -70,7 +70,10 @@ async function callGroqAgent(agentType, userMessage, context = '') {
 async function runBookSearchPipeline(buffer, mime) {
     const started = Date.now();
     const insights = {};
-    const read = await pageSearch.readPage(buffer).catch(() => ({ text: '', source: 'unavailable' }));
+    const read = await pageSearch.readPage(buffer).catch(error => {
+        if (error.code === 'OCR_BUSY') throw error;
+        return { text: '', source: 'unavailable' };
+    });
     insights.ocr = { agent: read.source, wordCount: read.text.split(/\s+/).filter(Boolean).length };
     let match, source, guess;
     if (read.text) {
@@ -135,6 +138,7 @@ router.post('/image', upload.single('image'), async (req, res) => {
         res.json(result);
 
     } catch (error) {
+        if (error.code === 'OCR_BUSY') return res.status(503).json({ success: false, message: error.message });
         console.error('Book search error:', error);
         res.status(500).json({
             success: false,

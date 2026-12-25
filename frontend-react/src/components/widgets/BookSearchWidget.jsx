@@ -8,7 +8,7 @@ export default function BookSearchWidget() {
     const token = useStore(s => s.token);
     const addToCart = useStore(s => s.addToCart);
     const setActiveBook = useStore(s => s.setActiveBook);
-    const [open, setOpen] = useState(false);
+    const [open, setOpen] = useState(true);
     const [source, setSource] = useState('');
     const [results, setResults] = useState([]);
     const [loading, setLoading] = useState(false);

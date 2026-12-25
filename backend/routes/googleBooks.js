@@ -216,43 +216,37 @@ router.post('/bulk-import', auth, adminOnly, async (req, res) => {
             skipped: []
         };
 
-        for (const book of books) {
+        const records = books.map(book => ({
+            id: 'gb' + require('node:crypto').randomUUID(),
+            title: book.title, author: book.author, description: book.description || null,
+            image_url: book.image_url || null, price: book.price ?? book.suggested_price ?? 199,
+            stock: book.stock ?? 10, page_count: book.page_count || null,
+            category: book.category || book.categories?.[0] || null, google_books_id: book.googleBooksId || null
+        }));
+        async function insertBatch(batch) {
             try {
-                // Check if already exists
-                if (book.googleBooksId) {
-                    const [existing] = await pool.query(
-                        'SELECT id FROM books WHERE google_books_id = ?',
-                        [book.googleBooksId]
-                    );
-                    if (existing.length > 0) {
-                        results.skipped.push({ title: book.title, reason: 'Already imported' });
-                        continue;
-                    }
+                const [saved] = await pool.query(`INSERT INTO books
+                    (id,title,author,description,image_url,price,stock,page_count,category,google_books_id)
+                    SELECT * FROM jsonb_to_recordset(?::jsonb) AS b(id text,title text,author text,description text,
+                        image_url text,price numeric,stock int,page_count int,category text,google_books_id text)
+                    ON CONFLICT (google_books_id) DO NOTHING RETURNING id,title`, [JSON.stringify(batch)]);
+                const ids = new Set(saved.rows.map(b => b.id));
+                results.success.push(...saved.rows);
+                for (const book of batch) {
+                    if (!ids.has(book.id)) results.skipped.push({ title: book.title, reason: 'Already imported' });
                 }
-
-                const bookId = 'gb' + Date.now().toString().slice(-8) + Math.random().toString(36).slice(-3);
-
-                await pool.query(`
-                    INSERT INTO books (id, title, author, description, image_url, price, stock, page_count, category, google_books_id, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
-                `, [
-                    bookId,
-                    book.title,
-                    book.author,
-                    book.description || null,
-                    book.image_url || null,
-                    book.price || book.suggested_price || 199,
-                    book.stock || 10,
-                    book.page_count || null,
-                    book.category || (book.categories && book.categories[0]) || null,
-                    book.googleBooksId || null
-                ]);
-
-                results.success.push({ id: bookId, title: book.title });
-            } catch (err) {
-                results.failed.push({ title: book.title, error: err.message });
+            } catch (error) {
+                // Isolate malformed records without losing the other titles in a batch.
+                if (!/^(22|23)/.test(error.code)) throw error;
+                if (batch.length === 1) results.failed.push({ title: batch[0].title, error: 'Invalid book data' });
+                else {
+                    const mid = Math.floor(batch.length / 2);
+                    await insertBatch(batch.slice(0, mid));
+                    await insertBatch(batch.slice(mid));
+                }
             }
         }
+        for (let i = 0; i < records.length; i += 100) await insertBatch(records.slice(i, i + 100));
 
         res.json({
             message: `Imported ${results.success.length} books`,

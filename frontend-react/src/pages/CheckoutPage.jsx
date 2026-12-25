@@ -7,24 +7,16 @@ import useStore from '../store/useStore';
 import { listAddresses, addAddress, deleteAddress, placeOrder, createRazorpayOrder, verifyPayment } from '../lib/api';
 import { money } from '../lib/utils';
 
+import { unitPrice, rentalPercent, shippingOptions as SHIPPING_OPTIONS, fees, COD_FEE } from '../../../backend/pricing.mjs';
+
 const STEPS = ['Cart Review', 'Address', 'Payment'];
-
-const SHIPPING_OPTIONS = [
-    { value: 'standard', label: 'Standard (5 days)', fee: 30 },
-    { value: 'express', label: 'Express (3 days)', fee: 70 },
-    { value: 'priority', label: 'Priority (1 day)', fee: 120 },
-];
-
-function rentFactor(days) {
-    return days === 60 ? 0.50 : 0.35;
-}
 
 export default function CheckoutPage() {
     const navigate = useNavigate();
     const token = useStore(s => s.token);
     const user = useStore(s => s.user);
-    const cart = useStore(s => s.cart);
-    const clearCart = useStore(s => s.clearCart);
+    const allLines = useStore(s => s.cart);
+    const finishCheckout = useStore(s => s.finishCheckout);
     const [step, setStep] = useState(0);
     const [addresses, setAddresses] = useState([]);
     const [selectedAddr, setSelectedAddr] = useState(null);
@@ -34,38 +26,30 @@ export default function CheckoutPage() {
     const [addressLoading, setAddressLoading] = useState(false);
     const [newAddr, setNewAddr] = useState({ label: 'Home', recipient: '', street: '', city: '', state: '', zip: '' });
     const [showNewAddr, setShowNewAddr] = useState(false);
+    const attempt = React.useRef(null);
     const [placed, setPlaced] = useState(false);
     const [orderId, setOrderId] = useState(null);
     const [rentDaysMap, setRentDaysMap] = useState({});
     const [giftEmailMap, setGiftEmailMap] = useState({});
+    const [editingGift, setEditingGift] = useState(null);
 
-    const orderMode = cart[0]?.mode || 'buy';
-
-    const subtotal = cart.reduce((s, c) => {
-        const effectiveDays = c.mode === 'rent' ? (rentDaysMap[c.book.id] ?? c.rentDays ?? 30) : 30;
-        const factor = c.mode === 'rent' ? rentFactor(effectiveDays) : 1;
-        return s + c.book.price * factor * c.qty;
-    }, 0);
-
-    const shippingFee = orderMode === 'buy'
-        ? (SHIPPING_OPTIONS.find(o => o.value === shippingSpeed)?.fee || 30)
-        : 0;
-    const codFee = (orderMode === 'buy' && payMode === 'cod') ? 10 : 0;
+    // Each order has one mode, rental term and recipient. Confirm each group separately.
+    const days = c => rentDaysMap[c.lineId] ?? c.rentDays ?? 30;
+    const recipient = c => (giftEmailMap[c.lineId] ?? c.giftEmail ?? '').trim();
+    const first = allLines[0];
+    const orderMode = first?.mode || 'buy';
+    const cart = allLines.filter(c => c.mode === orderMode &&
+        (orderMode !== 'rent' || days(c) === days(first)) &&
+        (orderMode !== 'gift' || c.lineId === editingGift || recipient(c) === recipient(first)));
+    const priceFor = c => unitPrice(c.book.price, c.mode, days(c));
+    const subtotal = cart.reduce((sum, c) => sum + Math.round(priceFor(c) * 100) * c.qty, 0) / 100;
+    const { shippingFee, codFee } = fees(orderMode, shippingSpeed, payMode);
     const total = subtotal + shippingFee + codFee;
 
     useEffect(() => {
         if (token) loadAddresses();
     }, [token]);
 
-    useEffect(() => {
-        const rMap = {}; const gMap = {};
-        cart.forEach(c => {
-            if (c.mode === 'rent') rMap[c.book.id] = c.rentDays ?? 30;
-            if (c.mode === 'gift') gMap[c.book.id] = c.giftEmail ?? '';
-        });
-        setRentDaysMap(rMap);
-        setGiftEmailMap(gMap);
-    }, []);
 
     // COD only available for buy mode
     useEffect(() => {
@@ -76,7 +60,7 @@ export default function CheckoutPage() {
         try {
             const list = await listAddresses(token);
             setAddresses(list);
-            if (list.length > 0 && !selectedAddr) setSelectedAddr(list[0].id);
+            setSelectedAddr(id => list.some(a => a.id === id) ? id : list[0]?.id ?? null);
         } catch { }
     }
 
@@ -102,17 +86,23 @@ export default function CheckoutPage() {
     async function handlePlaceOrder() {
         if (!selectedAddr) { toast.error('Select a delivery address'); return; }
         if (cart.length === 0) { toast.error('Cart is empty'); return; }
-
+        if (orderMode === 'gift' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient(first))) {
+            toast.error('Enter a valid recipient email'); return;
+        }
         const orderPayload = {
             mode: orderMode,
             items: cart.map(c => ({ book_id: c.book.id, quantity: c.qty })),
             shipping_address_id: selectedAddr,
             payment_method: payMode,
             ...(orderMode === 'buy' && { shipping_speed: shippingSpeed }),
-            ...(orderMode === 'rent' && { rental_duration: rentDaysMap[cart[0]?.book?.id] ?? cart[0]?.rentDays ?? 30 }),
-            ...(orderMode === 'gift' && { gift_email: giftEmailMap[cart[0]?.book?.id] ?? cart[0]?.giftEmail ?? '' }),
+            expected_total: total,
+            ...(orderMode === 'rent' && { rental_duration: days(first) }),
+            ...(orderMode === 'gift' && { gift_email: recipient(first) }),
         };
 
+        const signature = JSON.stringify([cart.map(c => c.lineId), orderPayload]);
+        if (attempt.current?.signature !== signature) attempt.current = { signature, key: crypto.randomUUID() };
+        orderPayload.checkout_key = attempt.current.key;
         setLoading(true);
         try {
             if (payMode === 'cod') {
@@ -120,7 +110,7 @@ export default function CheckoutPage() {
                 const oid = res?.order?.id || res?.order_id || res?.id;
                 setOrderId(oid);
                 setPlaced(true);
-                clearCart();
+                finishCheckout(cart);
                 toast.success('Order placed! 🎉');
             } else {
                 // Razorpay flow
@@ -130,8 +120,14 @@ export default function CheckoutPage() {
                 const res = await placeOrder(token, orderPayload);
                 const oid = res?.order?.id || res?.order_id || res?.id;
                 if (!oid) { toast.error('Failed to create order'); setLoading(false); return; }
+                if (res.order.payment_status === 'completed') {
+                    setOrderId(oid);
+                    setPlaced(true);
+                    finishCheckout(cart);
+                    return;
+                }
                 // Step 2: create Razorpay payment order
-                const paymentOrder = await createRazorpayOrder(token, total, oid);
+                const paymentOrder = await createRazorpayOrder(token, res.order.total, oid);
                 if (!paymentOrder?.orderId) { toast.error('Payment order creation failed'); setLoading(false); return; }
 
                 const options = {
@@ -146,7 +142,7 @@ export default function CheckoutPage() {
                             await verifyPayment(token, response, oid);
                             setOrderId(oid);
                             setPlaced(true);
-                            clearCart();
+                            finishCheckout(cart);
                             toast.success('Payment successful! 🎉');
                         } catch { toast.error('Payment verification failed'); }
                     },
@@ -169,7 +165,8 @@ export default function CheckoutPage() {
                 </div>
                 <h2 className="font-display text-2xl font-bold text-white mb-2">Order Placed!</h2>
                 <p className="text-muted mb-2">Your order has been confirmed.</p>
-                {orderId && <p className="text-sm text-brand-gold mb-6">Order #{orderId}</p>}
+                {orderId && <p className="text-sm text-brand-gold mb-6">Order reference #{orderId}</p>}
+                {allLines.length > 0 && <button className="btn-primary mb-4" onClick={() => { setPlaced(false); setStep(0); }}>Continue with remaining items</button>}
                 <div className="flex gap-3 justify-center">
                     <button onClick={() => navigate('/orders')} className="btn-primary">View Orders</button>
                     <button onClick={() => navigate('/catalog')} className="btn-secondary">Continue Shopping</button>
@@ -208,6 +205,7 @@ export default function CheckoutPage() {
                 ))}
             </div>
 
+            {allLines.length > cart.length && <p className="mb-4 text-brand-gold">Checking out {cart.length} of {allLines.length} selections. Different order types, rental terms and recipients are confirmed separately. Remaining items stay in your cart.</p>}
             <div className="grid lg:grid-cols-3 gap-6">
                 {/* Main */}
                 <div className="lg:col-span-2 space-y-4">
@@ -218,11 +216,10 @@ export default function CheckoutPage() {
                                 <span className="tag tag-gold text-xs">{modeLabel}</span>
                             </div>
                             {cart.map(item => {
-                                const effectiveDays = item.mode === 'rent' ? (rentDaysMap[item.book.id] ?? item.rentDays ?? 30) : 30;
-                                const factor = item.mode === 'rent' ? rentFactor(effectiveDays) : 1;
-                                const price = item.book.price * factor;
+                                const effectiveDays = days(item);
+                                const price = priceFor(item);
                                 return (
-                                    <div key={`${item.book.id}-${item.mode}`} className="card p-3">
+                                    <div key={item.lineId} className="card p-3">
                                         <div className="flex gap-3">
                                             <div className="w-12 h-16 rounded bg-brand-soft flex-shrink-0 overflow-hidden">
                                                 {item.book.image_url ? <img src={item.book.image_url} alt="" className="w-full h-full object-cover" /> : <div className="w-full h-full flex items-center justify-center text-lg">📖</div>}
@@ -231,7 +228,7 @@ export default function CheckoutPage() {
                                                 <p className="text-white text-sm font-medium truncate">{item.book.title}</p>
                                                 <p className="text-muted text-xs">
                                                     {item.mode === 'rent'
-                                                        ? `Rent · ${Math.round(rentFactor(effectiveDays) * 100)}% of price`
+                                                        ? `Rent · ${rentalPercent(effectiveDays)}% of price`
                                                         : item.mode === 'gift'
                                                             ? 'Gift'
                                                             : 'Purchase'} × {item.qty}
@@ -247,7 +244,7 @@ export default function CheckoutPage() {
                                                         <button
                                                             key={d}
                                                             type="button"
-                                                            onClick={() => setRentDaysMap(m => ({ ...m, [item.book.id]: d }))}
+                                                            onClick={() => setRentDaysMap(m => ({ ...m, [item.lineId]: d }))}
                                                             className="px-3 py-1 rounded-lg text-xs font-medium transition"
                                                             style={effectiveDays === d
                                                                 ? { background: 'rgba(160,120,48,0.18)', color: '#a07830', border: '1px solid rgba(160,120,48,0.40)' }
@@ -265,8 +262,10 @@ export default function CheckoutPage() {
                                                 <p className="text-xs font-medium mb-1.5" style={{ color: '#5c4a30' }}>Recipient Email</p>
                                                 <input
                                                     type="email"
-                                                    value={giftEmailMap[item.book.id] ?? ''}
-                                                    onChange={e => setGiftEmailMap(m => ({ ...m, [item.book.id]: e.target.value }))}
+                                                    onFocus={() => setEditingGift(item.lineId)}
+                                                    onBlur={() => setEditingGift(null)}
+                                                    value={giftEmailMap[item.lineId] ?? item.giftEmail ?? ''}
+                                                    onChange={e => setGiftEmailMap(m => ({ ...m, [item.lineId]: e.target.value }))}
                                                     placeholder="recipient@email.com"
                                                     className="w-full rounded-lg px-3 py-1.5 text-sm focus:outline-none"
                                                 />
@@ -368,7 +367,7 @@ export default function CheckoutPage() {
                             <div className="space-y-3">
                                 {[
                                     { value: 'razorpay', label: 'Razorpay (Card / UPI / Netbanking)', icon: CreditCard },
-                                    ...(orderMode === 'buy' ? [{ value: 'cod', label: 'Cash on Delivery (+₹10)', icon: Truck }] : []),
+                                    ...(orderMode === 'buy' ? [{ value: 'cod', label: `Cash on Delivery (+${money(COD_FEE)})`, icon: Truck }] : []),
                                 ].map(({ value, label, icon: Icon }) => (
                                     <div
                                         key={value}
@@ -398,11 +397,9 @@ export default function CheckoutPage() {
                     <h3 className="text-sm font-semibold text-white mb-4">Order Summary</h3>
                     <div className="space-y-2 text-sm">
                         {cart.map(c => {
-                            const effectiveDays = c.mode === 'rent' ? (rentDaysMap[c.book.id] ?? c.rentDays ?? 30) : 30;
-                            const factor = c.mode === 'rent' ? rentFactor(effectiveDays) : 1;
-                            const price = c.book.price * factor;
+                            const price = priceFor(c);
                             return (
-                                <div key={`${c.book.id}-${c.mode}`} className="flex justify-between gap-2">
+                                <div key={c.lineId} className="flex justify-between gap-2">
                                     <span className="text-muted truncate">{c.book.title} ×{c.qty}</span>
                                     <span className="text-white flex-shrink-0">{money(price * c.qty)}</span>
                                 </div>
@@ -424,7 +421,7 @@ export default function CheckoutPage() {
                         {orderMode === 'buy' && payMode === 'cod' && (
                             <div className="flex justify-between">
                                 <span className="text-muted">COD fee</span>
-                                <span className="text-white">+{money(10)}</span>
+                                <span className="text-white">+{money(codFee)}</span>
                             </div>
                         )}
                     </div>

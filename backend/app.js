@@ -34,7 +34,9 @@ app.use(helmet({
 
 app.use(cors(require('./config/cors')));
 
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '10mb', verify(req, res, buffer) {
+    if (req.path === '/api/payments/webhook') req.rawBody = buffer;
+} }));
 // Log paths without query parameters (reader URLs can contain credentials).
 morgan.token('pathname', req => req.path);
 app.use(morgan(':method :pathname :status :response-time ms', {
@@ -46,9 +48,16 @@ app.get('/', (_, res) => res.json({ service: 'BookNook', status: 'ok' }));
 app.get('/live', (_, res) => res.sendStatus(200));
 app.use(['/api/orders', '/api/admin/orders', '/api/library', '/api/resolution-agent'], require('./jobs/orderMaintenance'));
 app.use((req, res, next) => {
+    const path = req.path;
+    if (/^\/api\/(orders|book-content|admin)\b/.test(path)) {
+        const enqueuesJob = req.method === 'POST' &&
+            (path === '/api/orders' || /^\/api\/book-content\/[^/]+\/content$/.test(path));
+        res.once('finish', () => require('./jobs/background').wake(enqueuesJob && res.statusCode < 400));
+    }
     if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
         res.once('finish', () => {
-            if (res.statusCode < 400 && /^\/api\/(admin|google-books|book-content|orders|payments)\b/.test(req.path)) {
+            if (res.statusCode < 400 && path.startsWith('/api/reviews/') && path !== '/api/reviews/ratings/bulk') require('./routes/recommendations').invalidate();
+            if (res.statusCode < 400 && /^\/api\/(admin\/(books|orders\/unpaid)|google-books|book-content|orders)\b/.test(path)) {
                 require('./routes/books').clearCache();
             }
         });

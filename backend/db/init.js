@@ -12,7 +12,14 @@ async function initialize(connectionString) {
     try {
         await client.query('BEGIN');
         await client.query('SELECT pg_advisory_xact_lock(421347)');
-        await client.query(fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8'));
+        const migrations = ['schema.sql', '002-jobs.sql'];
+        await client.query('CREATE TABLE IF NOT EXISTS booknook_migrations (version text PRIMARY KEY, applied_at timestamptz DEFAULT now())');
+        const { rows } = await client.query('SELECT version FROM booknook_migrations');
+        for (const file of migrations) {
+            if (rows.some(row => row.version === file)) continue;
+            await client.query(fs.readFileSync(path.join(__dirname, file), 'utf8'));
+            await client.query('INSERT INTO booknook_migrations(version) VALUES ($1)', [file]);
+        }
         await client.query('COMMIT');
     } catch (error) {
         await client.query('ROLLBACK').catch(() => {});

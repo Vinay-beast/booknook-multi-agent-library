@@ -1,3 +1,4 @@
+const { unitPrice, fees, COD_FEE, shippingOptions } = require('../pricing.mjs');
 const trace = require('../services/log');
 // ============================================
 // SHOPPING AGENT API - AI Shopping Assistant
@@ -65,7 +66,7 @@ RESPOND ONLY WITH VALID JSON:
 async function findBookByQuery(bookQuery) {
     // Step 1: Try exact match first (fast path)
     const [exactMatch] = await pool.query(
-        'SELECT * FROM books WHERE LOWER(title) = LOWER(?) OR LOWER(author) = LOWER(?) LIMIT 1',
+        'SELECT id,title,author,price,stock,image_url FROM books WHERE LOWER(title) = LOWER(?) OR LOWER(author) = LOWER(?) LIMIT 1',
         [bookQuery, bookQuery]
     );
 
@@ -111,8 +112,7 @@ async function findBookByQuery(bookQuery) {
     // If only one candidate, return it directly
     if (candidates.length === 1) {
         trace('✓ Single candidate found');
-        const [fullBook] = await pool.query('SELECT * FROM books WHERE id = ?', [candidates[0].id]);
-        return fullBook[0];
+        return candidates[0];
     }
 
     // Step 3: Use AI to find best semantic match from candidates
@@ -136,7 +136,7 @@ Find the book that BEST matches the user's query. Consider:
 
 RESPOND ONLY WITH VALID JSON:
 {
-    "book_id": <number>,
+    "book_id": "<exact ID string from the list>",
     "confidence": <0-100>,
     "matched_title": "<book title>"
 }
@@ -159,22 +159,13 @@ If no good match exists, use: {"book_id": null, "confidence": 0, "matched_title"
             return null;
         }
 
-        // Fetch full book details
-        const [matchedBooks] = await pool.query('SELECT * FROM books WHERE id = ?', [result.book_id]);
-
-        if (matchedBooks.length > 0) {
-            trace(`✓ AI matched: "${matchedBooks[0].title}" (${result.confidence}% confidence)`);
-            return matchedBooks[0];
-        }
-
-        return null;
+        return candidates.find(b => String(b.id) === String(result.book_id)) ?? null;
 
     } catch (error) {
         console.error('⚠ AI matching failed:', error.message);
         // Fallback: return first candidate
         trace('↩ Falling back to first candidate');
-        const [fullBook] = await pool.query('SELECT * FROM books WHERE id = ?', [candidates[0].id]);
-        return fullBook.length > 0 ? fullBook[0] : null;
+        return candidates[0];
     }
 }
 
@@ -182,15 +173,9 @@ If no good match exists, use: {"book_id": null, "confidence": 0, "matched_title"
 // PREPARE ORDER DATA (NOT CREATED YET)
 // ============================================
 
-async function prepareOrderData(userId, bookId, mode, rentalDays = null, giftEmail = null, deliverySpeed = 'standard', paymentMethod = 'online') {
+async function prepareOrderData(book, mode, rentalDays = null, giftEmail = null, deliverySpeed = 'standard', paymentMethod = 'online') {
     try {
-        // Get book details
-        const [books] = await pool.query('SELECT * FROM books WHERE id = ?', [bookId]);
-        if (!books.length) {
-            throw new Error('Book not found');
-        }
-
-        const book = books[0];
+        const bookId = book.id;
         const fullPrice = Number(book.price || 0);
 
         // Validate payment method for non-buy modes
@@ -210,13 +195,7 @@ async function prepareOrderData(userId, bookId, mode, rentalDays = null, giftEma
         }
 
         // Calculate price based on mode
-        let finalPrice = fullPrice;
-
-        if (mode === 'rent') {
-            finalPrice = fullPrice * (rentalDuration === 30 ? 0.35 : 0.55);
-        } else if (mode === 'gift') {
-            finalPrice = fullPrice;
-        } // buy: keep fullPrice
+        const finalPrice = unitPrice(fullPrice, mode, rentalDuration);
 
         // Check stock for buy mode (but DON'T reduce it yet - will reduce on payment success)
         if (mode === 'buy') {
@@ -226,24 +205,7 @@ async function prepareOrderData(userId, bookId, mode, rentalDays = null, giftEma
         }
 
         // Calculate shipping fee and ETA based on delivery speed
-        let shippingFee = 0;
-        let etaDays = 0;
-
-        if (mode === 'buy') {
-            const shippingCosts = { standard: 30, express: 70, priority: 120 };
-            const etaMap = { standard: 5, express: 3, priority: 1 };
-
-            const speed = deliverySpeed || 'standard';
-            shippingFee = shippingCosts[speed] || 30;
-            etaDays = etaMap[speed] || 5;
-        }
-
-        // Calculate COD fee (only for buy with cod)
-        let codFee = 0;
-        if (mode === 'buy' && paymentMethod === 'cod') {
-            codFee = 10; // ₹10 COD handling fee
-        }
-
+        const { shippingFee, codFee, etaDays } = fees(mode, deliverySpeed, paymentMethod);
         const total = finalPrice + shippingFee + codFee;
 
         // Return prepared order data (NOT created in DB yet)
@@ -411,8 +373,7 @@ router.post('/process', auth, async (req, res) => {
         // STEP 3: Prepare order data (NOT creating order yet)
         trace('\n💳 Step 3: Preparing order data...');
         const preparedOrder = await prepareOrderData(
-            req.user.id,
-            book.id,
+            book,
             intent.action,
             intent.rental_days,
             intent.gift_email,
@@ -505,14 +466,12 @@ router.get('/suggestions', (req, res) => {
             rent: "rent [book name] for [30 or 60] days",
             gift: "gift [book name] to [email]"
         },
-        deliveryOptions: [
-            { speed: 'standard', fee: 30, days: 5, label: 'Standard (5 days) - ₹30' },
-            { speed: 'express', fee: 70, days: 3, label: 'Express (3 days) - ₹70' },
-            { speed: 'priority', fee: 120, days: 1, label: 'Priority (1 day) - ₹120' }
-        ],
+        deliveryOptions: shippingOptions.map(({ value, fee, days, label }) => ({
+                speed: value, fee, days, label: `${label} - ₹${fee}`
+            })),
         paymentOptions: [
             { method: 'online', label: 'Online Payment (Razorpay)', fee: 0, available: ['buy', 'rent', 'gift'] },
-            { method: 'cod', label: 'Cash on Delivery', fee: 40, available: ['buy'] }
+            { method: 'cod', label: 'Cash on Delivery', fee: COD_FEE, available: ['buy'] }
         ],
         rentalOptions: [
             { days: 30, label: '30 days' },

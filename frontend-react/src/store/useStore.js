@@ -1,5 +1,12 @@
+import { unitPrice } from '../../../backend/pricing.mjs';
 import { create } from 'zustand';
-import { setAuthToken, clearAuthToken } from '../lib/api';
+import { setAuthToken, clearAuthToken } from '../lib/api.js';
+
+function cartState(cart) {
+    const paise = cart.reduce((sum, c) =>
+        sum + Math.round(unitPrice(c.book.price, c.mode, c.rentDays) * 100) * c.qty, 0);
+    return { cart, cartTotal: paise / 100 };
+}
 
 const useStore = create((set, get) => ({
     // ---------- Auth ----------
@@ -22,7 +29,7 @@ const useStore = create((set, get) => ({
     },
 
     // ---------- Cart ----------
-    cart: [],          // [{ book, qty, mode:'buy'|'rent', rentDays, giftEmail }]
+    ...cartState([]),
     cartOpen: false,
 
     setCartOpen(v) { set({ cartOpen: v }); },
@@ -30,32 +37,31 @@ const useStore = create((set, get) => ({
 
     addToCart(book, mode = 'buy', { rentDays = 30, giftEmail = '' } = {}) {
         set(s => {
-            const existing = s.cart.findIndex(c => c.book.id === book.id && c.mode === mode);
+            const existing = s.cart.findIndex(c => c.book.id === book.id && c.mode === mode &&
+                (mode !== 'rent' || c.rentDays === rentDays) &&
+                (mode !== 'gift' || c.giftEmail === giftEmail.trim()));
+            const cart = [...s.cart];
             if (existing >= 0) {
-                const cart = [...s.cart];
                 cart[existing] = { ...cart[existing], qty: cart[existing].qty + 1 };
-                return { cart };
+            } else {
+                cart.push({ lineId: crypto.randomUUID(), book, qty: 1, mode, rentDays, giftEmail: giftEmail.trim() });
             }
-            return { cart: [...s.cart, { book, qty: 1, mode, rentDays, giftEmail }] };
+            return cartState(cart);
         });
     },
-    removeFromCart(bookId, mode) {
-        set(s => ({ cart: s.cart.filter(c => !(c.book.id === bookId && c.mode === mode)) }));
+    removeFromCart(lineId) {
+        set(s => cartState(s.cart.filter(c => c.lineId !== lineId)));
     },
-    updateQty(bookId, mode, qty) {
-        if (qty <= 0) { get().removeFromCart(bookId, mode); return; }
-        set(s => ({
-            cart: s.cart.map(c => c.book.id === bookId && c.mode === mode ? { ...c, qty } : c)
-        }));
+    updateQty(lineId, qty) {
+        if (qty <= 0) return get().removeFromCart(lineId);
+        set(s => cartState(s.cart.map(c => c.lineId === lineId ? { ...c, qty } : c)));
     },
-    clearCart() { set({ cart: [] }); },
-    get cartTotal() {
-        return get().cart.reduce((sum, c) => {
-            const rentFactor = c.rentDays === 60 ? 0.50 : 0.35;
-            const price = c.mode === 'rent' ? c.book.price * rentFactor : c.book.price;
-            return sum + price * c.qty;
-        }, 0);
+    finishCheckout(lines) {
+        const purchased = new Map(lines.map(c => [c.lineId, c.qty]));
+        set(s => cartState(s.cart.map(c => purchased.has(c.lineId)
+            ? { ...c, qty: c.qty - purchased.get(c.lineId) } : c).filter(c => c.qty > 0)));
     },
+    clearCart() { set(cartState([])); },
 
     // ---------- Wishlist ----------
     wishlistIds: new Set(),

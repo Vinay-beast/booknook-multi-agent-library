@@ -110,7 +110,11 @@ export default function HomePage() {
         finally { setLoading(false); }
     }, [token]);
 
-    useEffect(() => { loadAll(); }, [loadAll]);
+    useEffect(() => {
+        loadAll();
+        window.addEventListener('library-updated', loadAll);
+        return () => window.removeEventListener('library-updated', loadAll);
+    }, [loadAll]);
 
     function openLibraryBook(item) {
         const id = item.book_id || item.id;

@@ -56,6 +56,8 @@ export default function Navbar() {
             const updatedList = await getMyGifts(token);
             setGifts(updatedList);
             setGiftCount(updatedList.filter(g => !g.read_at).length);
+            if (!updatedList.some(g => g.id === giftId && g.recipient_user_id)) throw new Error('Gift could not be claimed');
+            window.dispatchEvent(new Event('library-updated'));
             toast.success('Book added to your library!');
         } catch (e) {
             toast.error(e.message || 'Failed to claim gift');

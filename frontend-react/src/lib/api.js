@@ -37,6 +37,19 @@ function resetReads() {
 function request(endpoint, options = {}) {
     const method = options.method ?? 'GET';
     if (method !== 'GET' && endpoint !== '/reviews/ratings/bulk') {
+        if (!/^\/(orders|admin\/(books|orders\/unpaid)|google-books|book-content)\b/.test(endpoint)) {
+            if (/^\/(summaries|recommendations|shopping-agent|admin\/services|resolution-agent\/process)\b/.test(endpoint)) {
+                return send(endpoint, options);
+            }
+            const prefix = endpoint.split('/')[1];
+            const invalidate = () => {
+                for (const [key, task] of pending) {
+                    if (task.resource === prefix) pending.delete(key);
+                }
+            };
+            invalidate();
+            return send(endpoint, options).finally(invalidate);
+        }
         resetReads();
         return send(endpoint, options).finally(resetReads);
     }
@@ -45,7 +58,7 @@ function request(endpoint, options = {}) {
     const hit = catalog.get(key);
     if (!options.refresh && hit && hit.until > Date.now()) return Promise.resolve(hit.value);
     // A caller with its own cancellation signal must never cancel another caller.
-    if (!options.signal && pending.has(key)) return pending.get(key);
+    if (!options.signal && pending.has(key)) return pending.get(key).promise;
     const revision = generation;
     const task = send(endpoint, options).then(value => {
         if (cacheable && generation === revision && !options.signal?.aborted) {
@@ -54,9 +67,9 @@ function request(endpoint, options = {}) {
         }
         return value;
     }).finally(() => {
-        if (pending.get(key) === task) pending.delete(key);
+        if (pending.get(key)?.promise === task) pending.delete(key);
     });
-    if (!options.signal) pending.set(key, task);
+    if (!options.signal) pending.set(key, { promise: task, resource: endpoint.split(/[/?]/)[1] });
     return task;
 }
 
@@ -91,11 +104,11 @@ async function send(endpoint, { method = 'GET', body = null, token = null, heade
 
 async function upload(endpoint, formData, { token = null, method = 'POST', timeoutMs = TIMEOUT_MS } = {}) {
     const url = `${API_BASE}${endpoint}`;
-    resetReads();
+    if (endpoint.startsWith('/book-content/')) resetReads();
     const headers = { ...authHeader(token) };
     const res = await fetchTimeout(url, { method, headers, body: formData }, timeoutMs);
     const text = await res.text();
-    resetReads();
+    if (endpoint.startsWith('/book-content/')) resetReads();
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = text || null; }
     if (!res.ok) {
@@ -164,13 +177,13 @@ export async function addAddress(token, addr) { return POST('/users/addresses', 
 export async function deleteAddress(token, id) { return DEL(`/users/addresses/${id}`, { token }); }
 
 // ---------- Books ----------
-export async function getBooks(page = 1, limit = 20, signal, refresh = false) {
-    const res = await GET(`/books?page=${page}&limit=${limit}`, { signal, refresh });
+export async function getBooks(page = 1, limit = 20, signal, refresh = false, sort = 'default') {
+    const res = await GET(`/books?page=${page}&limit=${limit}&sort=${encodeURIComponent(sort)}`, { signal, refresh });
     const books = (res?.books || res || []).map(mapBook);
     return { books, total: res?.total ?? books.length };
 }
-export async function searchBooks(query, page = 1, limit = 20, signal) {
-    const res = await GET(`/books/search?query=${encodeURIComponent(query)}&page=${page}&limit=${limit}`, { signal });
+export async function searchBooks(query, page = 1, limit = 20, signal, sort = 'default') {
+    const res = await GET(`/books/search?query=${encodeURIComponent(query)}&page=${page}&limit=${limit}&sort=${encodeURIComponent(sort)}`, { signal });
     const books = (res?.books || res || []).map(mapBook);
     return { books, total: res?.total ?? books.length };
 }
@@ -178,6 +191,9 @@ export async function getBookById(id) { return mapBook(await GET(`/books/${id}`)
 
 // ---------- Orders ----------
 export async function placeOrder(token, data) { return POST('/orders', data, { token }); }
+export function getOrderPage(token, page, status, signal) {
+    return GET(`/orders?page=${page}&status=${encodeURIComponent(status)}`, { token, signal });
+}
 export async function getOrders(token) {
     const res = await GET('/orders', { token });
     return Array.isArray(res) ? res : (res?.orders || []);
@@ -185,6 +201,10 @@ export async function getOrders(token) {
 export async function getOrderById(token, id) { return GET(`/orders/${id}`, { token }); }
 
 // ---------- Admin ----------
+export function getAdminPage(token, kind, options) {
+    return GET(`/admin/page/${kind}?${new URLSearchParams(options)}`, { token });
+}
+export function getImportedIds(token) { return GET('/admin/imported', { token }); }
 export async function getAdminOrders(token) { return GET('/admin/orders', { token }); }
 export async function getAdminUsers(token) { return GET('/admin/users', { token }); }
 export async function updateOrderStatus(token, id, status) { return PUT(`/admin/orders/${id}/status`, { status }, { token }); }

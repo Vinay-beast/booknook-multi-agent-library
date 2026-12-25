@@ -50,9 +50,17 @@ test('shopping assistant prepares a purchase without placing an order', async t 
 
 test('support runs classification, retrieval, resolution and composition', async t => {
     const mock = t.mock.method(groq, 'runAgent', async () => ({ category: 'order_status', message: 'Order found' }));
-    const result = await invoke(t, 'resolutionAgent', '/process', { query: 'Where is my order?' });
-    assert.equal(mock.mock.callCount(), 4);
+    const result = await invoke(t, 'resolutionAgent', '/process', { query: 'Can you investigate a delay in my order?' });
+    assert.equal(mock.mock.callCount(), 3);
     assert.equal(result.message, 'Order found');
+});
+
+test('support looks up payment actions without asking another model to confirm payments', async t => {
+    const model = t.mock.method(groq, 'runAgent', async () => ({ category: 'payment_issue' }));
+    const result = await invoke(t, 'resolutionAgent', '/process', { query: 'Payment failed' });
+    assert.equal(result.action, 'escalate');
+    assert.equal(result.actionButtonText, 'Request payment review');
+    assert.equal(model.mock.callCount(), 1);
 });
 
 test('image search goes from OCR to catalog match', async t => {

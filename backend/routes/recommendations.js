@@ -128,7 +128,7 @@ IMPORTANT:
 Output ranked books with scores (rank as many as provided, the system will limit based on user request).
 
 RESPOND ONLY WITH VALID JSON:
-{"ranked_books": [{"book_id": 1, "final_score": 85, "scores": {...}, "reason": "..."}]}`
+{"ranked_books": [{"book_id": "exact catalog ID", "final_score": 85, "scores": {...}, "reason": "..."}]}`
     },
 
     COORDINATOR: {
@@ -203,7 +203,8 @@ async function getUserPurchaseHistory(userId) {
         FROM orders o
         JOIN order_items oi ON o.id = oi.order_id
         JOIN books b ON oi.book_id = b.id
-        WHERE o.user_id = ? AND o.payment_status = 'completed'
+        WHERE o.user_id = ? AND o.payment_status = 'completed' AND o.status <> 'Cancelled'
+          AND NOT starts_with(coalesce(o.razorpay_payment_id,''),'pay_DEMO_')
         ORDER BY o.created_at DESC
         LIMIT 20
     `, [userId]);
@@ -213,15 +214,14 @@ async function getUserPurchaseHistory(userId) {
 
 async function getPopularBooks(limit = 10) {
     const [books] = await pool.query(`
-        SELECT b.id,b.title,b.author,b.price,b.category,b.stock,b.description,b.image_url, COUNT(DISTINCT oi.id) as order_count,
-               COALESCE(AVG(r.rating), 0) as avg_rating,
-               COUNT(DISTINCT r.id) as review_count
+        SELECT b.id,b.title,b.author,b.price,b.category,b.stock,b.description,b.image_url,b.page_count,
+               coalesce(sales.n,0) AS order_count,coalesce(r.avg_rating,0) AS avg_rating,coalesce(r.n,0) AS review_count
         FROM books b
-        LEFT JOIN order_items oi ON b.id = oi.book_id
-        LEFT JOIN reviews r ON b.id = r.book_id
-        WHERE b.stock > 0
-        GROUP BY b.id
-        ORDER BY order_count DESC, avg_rating DESC, b.created_at DESC
+        LEFT JOIN (SELECT oi.book_id,count(*) n FROM order_items oi JOIN orders o ON o.id=oi.order_id
+                 WHERE o.payment_status='completed' AND o.status <> 'Cancelled'
+                 AND NOT starts_with(coalesce(o.razorpay_payment_id,''),'pay_DEMO_') GROUP BY oi.book_id) sales ON sales.book_id=b.id
+        LEFT JOIN (SELECT book_id,avg(rating) avg_rating,count(*) n FROM reviews GROUP BY book_id) r ON r.book_id=b.id
+        WHERE b.stock>0 ORDER BY order_count DESC, avg_rating DESC, b.created_at DESC
         LIMIT ?
     `, [limit]);
     return books;
@@ -250,7 +250,7 @@ async function getBookRatings(bookIds) {
     return ratingsMap;
 }
 
-async function filterBooks(books, filters) {
+function filterBooks(books, filters) {
     let filtered = [...books];
 
     if (filters.max_price) {
@@ -273,7 +273,28 @@ async function filterBooks(books, filters) {
 // MULTI-AGENT ORCHESTRATION
 // ============================================
 
+const recommendations = new Map();
+const pending = new Map();
+let revision = 0;
+router.invalidate = () => { revision++; recommendations.clear(); pending.clear(); };
+
 async function runMultiAgentRecommendation(userQuery, userId) {
+    const key = JSON.stringify([userId, userQuery.trim().toLowerCase()]);
+    const hit = recommendations.get(key);
+    if (hit?.until > Date.now()) return hit.value;
+    if (pending.has(key)) return pending.get(key);
+    const version = revision;
+    const task = recommend(userQuery, userId).then(value => {
+        if (version === revision && value.success && value.recommendations?.length && !value.fallback) {
+            if (recommendations.size >= 50) recommendations.delete(recommendations.keys().next().value);
+            recommendations.set(key, { value, until: Date.now() + 60000 });
+        }
+        return value;
+    }).finally(() => { if (pending.get(key) === task) pending.delete(key); });
+    pending.set(key, task);
+    return task;
+}
+async function recommend(userQuery, userId) {
     trace('\n' + '═'.repeat(60));
     trace('🚀 MULTI-AGENT RECOMMENDATION SYSTEM');
     trace('═'.repeat(60));
@@ -285,6 +306,8 @@ async function runMultiAgentRecommendation(userQuery, userId) {
     const startTime = Date.now();
 
     try {
+        const [available] = await pool.query('SELECT id FROM books WHERE stock>0 LIMIT 1');
+        if (!available.length) return { success: true, recommendations: [], message: 'No books are currently in stock.' };
         const [intentResult, purchaseHistory] = await Promise.all([
             callGroqAgent('INTENT', userQuery),
             getUserPurchaseHistory(userId)
@@ -322,92 +345,40 @@ Mood Analysis: ${JSON.stringify(moodResult)}`;
 
         // ========== Execute Database Search ==========
         trace('\n💾 PHASE 5: Database Search');
-        let books = [];
-        let matchedBooks = []; // Track books that actually match the query
-
-        // Primary search based on Search Agent's strategy
-        if (intentResult.genre) {
-            trace(`   Searching by genre: ${intentResult.genre}`);
-            books = await searchBooksByCategory(intentResult.genre, 30);
-            matchedBooks = [...books]; // These are matched books
-        }
-
-        // ALWAYS do keyword search to find more relevant books
-        // Keywords are already expanded with synonyms by the AI agents
-        const keywords = [
-            ...(intentResult.keywords || []),
-            ...(moodResult.search_keywords || []),
-            ...(searchResult.search_terms || [])
-        ].filter(Boolean);
-
-        // Remove duplicates from combined keywords
-        const allKeywords = [...new Set(keywords.map(k => k.toLowerCase()))];
-
-        if (allKeywords.length > 0) {
-            trace(`   Searching by keywords: ${allKeywords.join(', ')}`);
-            const keywordBooks = await searchBooksByKeywords(allKeywords, 30);
-
-            // Add to matched books (these are relevant matches)
-            for (const book of keywordBooks) {
-                if (!matchedBooks.find(b => b.id === book.id)) {
-                    matchedBooks.push(book);
-                }
-            }
-            books = [...books, ...keywordBooks];
-        }
-
-        // Get requested count for smart fallback
+        const keywords = [intentResult.keywords, moodResult.search_keywords, searchResult.search_terms]
+            .flat().filter(k => typeof k === 'string' && k.trim()).map(k => k.trim().toLowerCase());
+        const [genreBooks, keywordBooks] = await Promise.all([
+            intentResult.genre ? searchBooksByCategory(intentResult.genre, 30) : [],
+            searchBooksByKeywords([...new Set(keywords)], 30)
+        ]);
+        const candidates = new Map();
+        for (const book of [...genreBooks, ...keywordBooks]) candidates.set(book.id, book);
         const requestedCount = Math.min(Math.max(intentResult.book_count || 5, 1), 10);
-
-        // Smart fallback: Only fill remaining slots with popular books
-        // Keep matched books and only add popular books to fill the gap
-        if (matchedBooks.length < requestedCount) {
-            const neededCount = requestedCount - matchedBooks.length + 5; // Get extra for filtering
-            trace(`   Found ${matchedBooks.length} matching books, need ${requestedCount}. Fetching ${neededCount} popular books to fill gaps.`);
-            const popularBooks = await getPopularBooks(neededCount);
-
-            // Add popular books only if not already in matched books
-            for (const book of popularBooks) {
-                if (!books.find(b => b.id === book.id)) {
-                    books.push(book);
-                }
-            }
-        }
-
-        // Remove duplicates
-        const uniqueBooks = [];
-        const seenIds = new Set();
-        for (const book of books) {
-            if (!seenIds.has(book.id)) {
-                seenIds.add(book.id);
-                uniqueBooks.push(book);
-            }
-        }
-        books = uniqueBooks;
-
-        trace(`   📚 Found ${books.length} unique books`);
-
-        // Apply filters
         const filters = {
             max_price: intentResult.max_budget,
             min_pages: moodResult.page_count_suggestion?.min,
             max_pages: moodResult.page_count_suggestion?.max
         };
-
-        books = await filterBooks(books, filters);
+        const matchedBooks = filterBooks([...candidates.values()], filters);
+        let books = [...matchedBooks];
+        if (books.length < requestedCount) {
+            const popular = await getPopularBooks(requestedCount + 5);
+            books.push(...filterBooks(popular, filters).filter(b => !candidates.has(b.id)));
+        }
         trace(`   📚 After filtering: ${books.length} books`);
+        if (!books.length) return { success: true, recommendations: [], message: 'No available books match those preferences.' };
 
         // ========== Get Ratings for Books ==========
         trace('\n⭐ PHASE 5.5: Fetching Ratings & Reviews');
-        const bookIds = books.map(b => b.id);
-        const ratingsMap = await getBookRatings(bookIds);
+        const unrated = books.filter(b => b.avg_rating == null).map(b => b.id);
+        const ratingsMap = unrated.length ? await getBookRatings(unrated) : {};
 
         // Add ratings to books and mark if they are matched or fallback
         const matchedBookIds = new Set(matchedBooks.map(b => b.id));
         books = books.map(b => ({
             ...b,
-            avg_rating: ratingsMap[b.id]?.avg_rating || 0,
-            review_count: ratingsMap[b.id]?.review_count || 0,
+            avg_rating: ratingsMap[b.id]?.avg_rating ?? Number(b.avg_rating || 0),
+            review_count: ratingsMap[b.id]?.review_count ?? Number(b.review_count || 0),
             isMatched: matchedBookIds.has(b.id) // Mark if book matched the query
         }));
         trace(`   ⭐ Added ratings for ${Object.keys(ratingsMap).length} books`);
@@ -576,7 +547,7 @@ ${finalBooks.map((b, i) => `${i + 1}. "${b.title}" by ${b.author} (₹${b.price}
                 },
                 ranking: {
                     agent: AGENTS.RANKING.name,
-                    books_evaluated: books.length,
+                    books_evaluated: booksForRanking.length,
                     top_scores: rankingResult.ranked_books?.slice(0, 3).map(r => ({
                         title: books.find(b => b.id === r.book_id)?.title,
                         score: r.final_score
@@ -589,7 +560,7 @@ ${finalBooks.map((b, i) => `${i + 1}. "${b.title}" by ${b.author} (₹${b.price}
                 }
             },
             debug: {
-                totalAgentCalls: 6,
+                totalAgentCalls: purchaseHistory?.length ? 6 : 5,
                 processingTimeMs: endTime - startTime,
                 booksSearched: books.length,
                 booksRecommended: finalBooks.length

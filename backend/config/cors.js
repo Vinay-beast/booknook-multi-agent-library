@@ -7,6 +7,7 @@ const origins = new Set([
 ].map(value => new URL(value).origin));
 
 module.exports = {
+    exposedHeaders: ['Accept-Ranges', 'Content-Range', 'Content-Length'],
     origin(origin, callback) {
         callback(null, !origin || origins.has(origin));
     },

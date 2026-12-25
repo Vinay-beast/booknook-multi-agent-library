@@ -1,7 +1,7 @@
 const trace = require('../services/log');
 // backend/routes/resolutionAgent.js
 // MULTI-AGENT RESOLUTION & SUPPORT SYSTEM
-// Features: 4 Specialized Agents (Intent Classifier, Data Retrieval, Resolution Engine, Response Composer)
+// Intent classification, database retrieval, resolution and response composition.
 // Uses Groq API with the shared model configuration.
 
 const router = require('express').Router();
@@ -11,12 +11,7 @@ const groq = require('../services/groqClient');
 const crypto = require('crypto');
 
 // ============================================
-// GROQ API CONFIGURATION
-// ============================================
-
-// ============================================
-// AGENT DEFINITIONS — 4 specialized agents
-// ============================================
+// Three model stages share deterministic order retrieval.
 const AGENTS = {
     INTENT: {
         name: '🎯 Intent Classifier',
@@ -37,29 +32,14 @@ RESPOND ONLY WITH VALID JSON:
 {"category": "payment_issue", "urgency": "high", "keywords": [], "reasoning": "..."}`
     },
 
-    DATA_RETRIEVAL: {
-        name: '🔍 Data Retrieval Agent',
-        role: 'Determine what data to fetch based on intent',
-        systemPrompt: `You are the Data Retrieval Agent. Given the classified intent and available user data, decide what information is needed.
-
-Based on the intent category, determine:
-1. data_needed: array of data types to fetch ["orders", "failed_payments", "last_order", "payment_details"]
-2. filters: any filters to apply (status, date range, etc.)
-3. priority_data: the most important piece of data for this query
-
-RESPOND ONLY WITH VALID JSON:
-{"data_needed": [], "filters": {}, "priority_data": "..."}`
-    },
-
     RESOLUTION: {
         name: '⚡ Resolution Engine',
         role: 'Analyze data and determine the resolution action',
         systemPrompt: `You are the Resolution Engine Agent for a bookstore. Given user intent and their order/payment data, determine the resolution.
 
 For payment_issue:
-- If there's a failed order with payment deducted → recommend "retry_payment" or "auto_resolve"
-- If payment_status is 'failed' but razorpay_payment_id exists → payment was captured but order failed → "auto_resolve"
-- If no failed orders found → "no_issue_found"
+- Never claim a payment was captured or advise paying again.
+- If no matching payments are found, explain that there is no matching record.
 
 For order_status:
 - Calculate days remaining from delivery_eta
@@ -93,7 +73,7 @@ Rules:
 - If amounts are mentioned, use ₹ symbol
 
 Output:
-1. message: the formatted response message (can include <br> for line breaks, <strong> for emphasis)
+1. message: plain text with line breaks
 2. show_action_button: true/false — whether to show a resolution action button
 3. action_button_text: text for the button (e.g., "Resolve Payment", "View Order")
 4. action_type: the action the button triggers ("resolve_payment", "view_order", "contact_support")
@@ -115,49 +95,35 @@ async function callGroqAgent(agentType, userMessage, context = '') {
 // HELPER: Fetch user order data
 // ============================================
 async function getUserOrders(userId, filters = {}) {
-    let query = `
-        SELECT o.*, 
-               STRING_AGG(b.title, ', ') as book_titles,
-               STRING_AGG(b.id, ',') as book_ids,
-               (SELECT COUNT(*) FROM orders o2 WHERE o2.user_id = o.user_id AND o2.id <= o.id) as user_order_number
-        FROM orders o
-        LEFT JOIN order_items oi ON o.id = oi.order_id
-        LEFT JOIN books b ON oi.book_id = b.id
-        WHERE o.user_id = ?
-    `;
-    const params = [userId];
-
-    if (filters.payment_status) {
-        query += ` AND o.payment_status = ?`;
-        params.push(filters.payment_status);
-    }
-    if (filters.status) {
-        query += ` AND o.status = ?`;
-        params.push(filters.status);
-    }
-
-    query += ` GROUP BY o.id ORDER BY o.created_at DESC`;
-
-    if (filters.limit) {
-        query += ` LIMIT ?`;
-        params.push(filters.limit);
-    }
-
-    const [rows] = await pool.query(query, params);
+    const [rows] = await pool.query(`
+        SELECT recent.*, details.book_titles, details.book_ids
+        FROM (
+            SELECT id, mode, total, status, created_at, payment_status, payment_method,
+                   delivery_eta, shipping_speed, rental_end, razorpay_payment_id, razorpay_order_id,
+                   row_number() OVER (ORDER BY created_at,id)::int AS user_order_number
+            FROM orders WHERE user_id=? AND (payment_status='completed' OR payment_status IS NULL)
+            ORDER BY created_at DESC,id DESC LIMIT ?
+        ) recent
+        CROSS JOIN LATERAL (
+            SELECT string_agg(b.title, ', ') AS book_titles, string_agg(b.id, ',') AS book_ids
+            FROM order_items oi JOIN books b ON b.id=oi.book_id WHERE oi.order_id=recent.id
+        ) details ORDER BY recent.created_at DESC,recent.id DESC
+    `, [userId, filters.limit ?? 5]);
     return rows;
 }
 
 async function getFailedPaymentOrders(userId) {
     const [rows] = await pool.query(`
-        SELECT o.*, 
+        SELECT o.id, o.mode, o.total, o.status, o.created_at, o.payment_status, o.payment_method,
+               o.delivery_eta, o.shipping_speed, o.rental_end, o.razorpay_payment_id, o.razorpay_order_id,
                STRING_AGG(b.title, ', ') as book_titles,
                STRING_AGG(b.id, ',') as book_ids,
-               (SELECT COUNT(*) FROM orders o2 WHERE o2.user_id = o.user_id AND o2.id <= o.id) as user_order_number
+               o.review_requested_at
         FROM orders o
         LEFT JOIN order_items oi ON o.id = oi.order_id
         LEFT JOIN books b ON oi.book_id = b.id
         WHERE o.user_id = ? 
-          AND (o.payment_status = 'failed' OR o.payment_status = 'pending')
+          AND o.payment_status IN ('failed','pending','review')
           AND o.razorpay_order_id IS NOT NULL
         GROUP BY o.id
         ORDER BY o.created_at DESC
@@ -171,7 +137,7 @@ async function getFailedPaymentOrders(userId) {
 
 /**
  * POST /api/resolution-agent/process
- * Main orchestrator — runs all 4 agents in sequence
+ * Main orchestrator — classifies requests and looks up order records
  */
 router.post('/process', auth, async (req, res) => {
     try {
@@ -180,6 +146,12 @@ router.post('/process', auth, async (req, res) => {
             return res.status(400).json({ success: false, message: 'Query is required' });
         }
 
+        if (/^(?:last order|order status|where is my order|track my order|what is the status of my order)[?.!]*$/i.test(query.trim())) {
+            const rows = await getUserOrders(req.user.id, { limit: 1 });
+            const order = rows[0];
+            return res.json({ success: true, source: 'order records', recentOrders: rows,
+                message: order ? `Order #${order.user_order_number}: ${order.status}. Payment: ${order.payment_status}.` : 'No orders found.' });
+        }
         trace('\n' + '═'.repeat(60));
         trace('🛡️ RESOLUTION AGENT PIPELINE START');
         trace('═'.repeat(60));
@@ -198,22 +170,14 @@ router.post('/process', auth, async (req, res) => {
         };
         trace(`\n📋 Intent: ${intentResult.category} (urgency: ${intentResult.urgency})`);
 
-        // ── Agent 2: Data Retrieval ──
-        const dataContext = `Intent: ${intentResult.category}, Urgency: ${intentResult.urgency}, Keywords: ${(intentResult.keywords || []).join(', ')}`;
-        const dataResult = await callGroqAgent('DATA_RETRIEVAL', query, dataContext);
-        agentInsights.dataRetrieval = {
-            agent: AGENTS.DATA_RETRIEVAL.name,
-            dataPulled: dataResult.data_needed || [],
-            priorityData: dataResult.priority_data || ''
-        };
-
         // ── Fetch actual data from DB ──
         let orderData = {};
         const category = intentResult.category || 'general_help';
 
         if (category === 'payment_issue') {
-            orderData.failedOrders = await getFailedPaymentOrders(req.user.id);
-            orderData.recentOrders = await getUserOrders(req.user.id, { limit: 3 });
+            [orderData.failedOrders, orderData.recentOrders] = await Promise.all([
+                getFailedPaymentOrders(req.user.id), getUserOrders(req.user.id, { limit: 3 })
+            ]);
         } else if (category === 'order_status') {
             orderData.recentOrders = await getUserOrders(req.user.id, { limit: 5 });
         } else if (category === 'last_order') {
@@ -222,6 +186,27 @@ router.post('/process', auth, async (req, res) => {
             orderData.recentOrders = await getUserOrders(req.user.id, { limit: 3 });
         }
 
+        agentInsights.dataRetrieval = {
+            agent: 'Order records', dataPulled: Object.keys(orderData), priorityData: Object.keys(orderData)[0]
+        };
+        // The payment action is determined by stored state. No model can confirm a charge.
+        if (orderData.failedOrders?.length) {
+            const payment = orderData.failedOrders[0];
+            const demo = payment.razorpay_payment_id?.startsWith('pay_DEMO_');
+            const requested = !!payment.review_requested_at;
+            return res.json({
+                success: true, category, agentInsights, ...orderData,
+                action: demo ? 'auto_resolve' : 'escalate',
+                message: demo ? 'A simulated payment failure was found. You can resolve the demo below.'
+                    : requested ? 'Your payment review is pending.'
+                    : 'This payment needs review. Request support before paying again.',
+                showActionButton: !requested, actionType: 'resolve_payment',
+                actionButtonText: demo ? 'Resolve demo' : 'Request payment review'
+            });
+        }
+        const records = JSON.stringify(orderData, (key, value) =>
+            key === 'id' || key.startsWith('razorpay_') ? undefined : value);
+
         // ── Agent 3: Resolution Engine ──
         const resolutionContext = `
 Intent: ${category}
@@ -229,7 +214,7 @@ Urgency: ${intentResult.urgency}
 User Query: "${query}"
 
 Order Data:
-${JSON.stringify(orderData)}
+${records}
         `.trim();
 
         const resolutionResult = await callGroqAgent('RESOLUTION', query, resolutionContext);
@@ -241,27 +226,12 @@ ${JSON.stringify(orderData)}
         };
         trace(`\n⚡ Resolution: ${resolutionResult.action} (confidence: ${resolutionResult.confidence})`);
 
-        // ── Deterministic override — never trust the LLM when we have clear evidence ──
-        // If it's a payment issue AND we found a failed order with a payment ID → always auto_resolve
-        if (category === 'payment_issue' && orderData.failedOrders?.length > 0) {
-            const fo = orderData.failedOrders[0];
-            if (fo.razorpay_payment_id) {
-                resolutionResult.action = 'auto_resolve';
-                resolutionResult.confidence = 'high';
-                resolutionResult.resolution_details = `Found payment issue on order #${fo.user_order_number || fo.id} for ₹${fo.total} (${fo.book_titles}). Payment ID ${fo.razorpay_payment_id} is captured. Ready to auto-resolve.`;
-                agentInsights.resolution.action = 'auto_resolve';
-                agentInsights.resolution.confidence = 'high';
-                agentInsights.resolution.details = resolutionResult.resolution_details;
-                trace(`   🔒 Deterministic override → auto_resolve (payment ID found)`);
-            }
-        }
-
         // ── Agent 4: Response Composer ──
         const composerContext = `
 Intent: ${category}
 Resolution Action: ${resolutionResult.action}
 Resolution Details: ${resolutionResult.resolution_details || 'N/A'}
-Data Summary: ${resolutionResult.data_summary || JSON.stringify(orderData).substring(0, 500)}
+Data Summary: ${resolutionResult.data_summary || records.substring(0, 500)}
 Urgency: ${intentResult.urgency}
         `.trim();
 
@@ -287,14 +257,7 @@ Urgency: ${intentResult.urgency}
             failedOrders: orderData.failedOrders || [],
         };
 
-        // ── Force action button whenever action is auto_resolve ──
-        // The Composer LLM may forget to set show_action_button=true — make it deterministic
-        if (resolutionResult.action === 'auto_resolve' && orderData.failedOrders?.length > 0) {
-            response.showActionButton = true;
-            response.actionButtonText = response.actionButtonText || '🔧 Resolve My Payment';
-            response.actionType = 'resolve_payment';
-        }
-
+        if (response.actionType === 'resolve_payment') response.showActionButton = false;
         response.recentOrders = (orderData.recentOrders || orderData.lastOrder || []).slice(0, 3);
 
         res.json(response);
@@ -303,10 +266,10 @@ Urgency: ${intentResult.urgency}
         try {
             const failed = /payment|refund|charged|failed/i.test(req.body.query || '');
             const rows = failed ? await getFailedPaymentOrders(req.user.id) : await getUserOrders(req.user.id, { limit: 3 });
-            const summary = rows.map(o => 'Order #' + o.id + ': ' + o.status + ', payment ' + o.payment_status).join('\\n');
+            const summary = rows.map(o => (failed ? 'Payment reference #' + o.id : 'Order #' + o.user_order_number) + ': ' + o.status + ', payment ' + o.payment_status).join('\\n');
             res.json({ success: true, source: 'order records', message: summary || 'No matching orders found.',
                 recentOrders: rows, failedOrders: failed ? rows : [], showActionButton: failed && rows.length > 0,
-                actionType: 'resolve_payment', actionButtonText: 'Resolve payment' });
+                actionType: 'resolve_payment', actionButtonText: rows[0]?.razorpay_payment_id?.startsWith('pay_DEMO_') ? 'Resolve demo' : 'Request payment review' });
         } catch {
             res.status(503).json({ success: false, message: 'Order information is temporarily unavailable.' });
         }
@@ -328,7 +291,6 @@ router.post('/demo/simulate-failure', auth, async (req, res) => {
         );
         if (!books.length) {
             await conn.rollback();
-            conn.release();
             return res.status(400).json({ success: false, message: 'No books available for demo' });
         }
         const book = books[0];
@@ -353,7 +315,6 @@ router.post('/demo/simulate-failure', auth, async (req, res) => {
         );
 
         await conn.commit();
-        conn.release();
 
         res.json({
             success: true,
@@ -369,10 +330,9 @@ router.post('/demo/simulate-failure', auth, async (req, res) => {
         });
     } catch (error) {
         await conn.rollback();
-        conn.release();
         console.error('Demo simulate failure error:', error);
         res.status(500).json({ success: false, message: 'Failed to simulate payment failure' });
-    }
+    } finally { conn.release(); }
 });
 
 /**
@@ -387,7 +347,7 @@ router.get('/payment-issues', auth, async (req, res) => {
             count: failedOrders.length,
             orders: failedOrders.map(o => ({
                 id: o.id,
-                user_order_number: o.user_order_number,
+                review_requested_at: o.review_requested_at,
                 total: o.total,
                 book_titles: o.book_titles,
                 payment_status: o.payment_status,
@@ -459,21 +419,18 @@ router.post('/resolve-payment/:orderId', auth, async (req, res) => {
             });
         }
 
-        // For real orders — mark as needing review (in production would trigger refund flow)
-        await pool.query(`
-            UPDATE orders 
-            SET notes = CONCAT(COALESCE(notes, ''), ' | Resolution requested by user at ${new Date().toISOString()}'),
-                updated_at = NOW()
-            WHERE id = ? AND user_id = ?
+        const [update] = await pool.query(`
+            UPDATE orders SET review_requested_at=COALESCE(review_requested_at,now())
+            WHERE id=? AND user_id=? AND payment_status IN ('failed','pending','review')
+            AND razorpay_order_id IS NOT NULL
         `, [orderId, req.user.id]);
-
+        if (!update.affectedRows) return res.status(409).json({ message: 'Payment status changed. Refresh your orders.' });
         res.json({
             success: true,
-            message: 'Your payment issue has been escalated. Our team will resolve this within 24 hours.',
+            message: 'Payment review requested. Your payment is still awaiting confirmation.',
             resolved: false,
             escalated: true
         });
-
     } catch (error) {
         console.error('Resolve payment error:', error);
         res.status(500).json({ success: false, message: 'Failed to resolve payment issue' });
@@ -487,7 +444,12 @@ router.post('/resolve-payment/:orderId', auth, async (req, res) => {
 router.get('/order-status/:orderId', auth, async (req, res) => {
     try {
         const [orders] = await pool.query(`
-            SELECT o.*, 
+            SELECT o.id, o.mode, o.total, o.status, o.created_at, o.payment_status, o.payment_method,
+               o.delivery_eta, o.shipping_speed, o.rental_end, o.razorpay_payment_id, o.razorpay_order_id,
+                   CASE WHEN o.payment_status='completed' OR o.payment_status IS NULL THEN
+                       (SELECT count(*)::int FROM orders p WHERE p.user_id=o.user_id
+                        AND (p.payment_status='completed' OR p.payment_status IS NULL)
+                        AND (p.created_at,p.id)<=(o.created_at,o.id)) END AS user_order_number,
                    STRING_AGG(b.title, ', ') as book_titles
             FROM orders o
             LEFT JOIN order_items oi ON o.id = oi.order_id
@@ -521,6 +483,7 @@ router.get('/order-status/:orderId', auth, async (req, res) => {
             success: true,
             order: {
                 id: order.id,
+                user_order_number: order.user_order_number,
                 mode: order.mode,
                 status: order.status,
                 total: order.total,
@@ -554,6 +517,7 @@ router.get('/last-order', auth, async (req, res) => {
             success: true,
             order: {
                 id: order.id,
+                user_order_number: order.user_order_number,
                 mode: order.mode,
                 status: order.status,
                 total: order.total,

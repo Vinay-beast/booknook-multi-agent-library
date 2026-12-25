@@ -3,7 +3,8 @@ import React, { useState } from 'react';
 import { ShoppingBag, X, Send, Bot, CheckCircle } from 'lucide-react';
 import toast from 'react-hot-toast';
 import useStore from '../../store/useStore';
-import { processShoppingQuery, placeOrder, createRazorpayOrder, verifyPayment } from '../../lib/api';
+import { Link } from 'react-router-dom';
+import { listAddresses, processShoppingQuery, placeOrder, createRazorpayOrder, verifyPayment } from '../../lib/api';
 import { money } from '../../lib/utils';
 
 export default function ShoppingAgentWidget() {
@@ -17,6 +18,20 @@ export default function ShoppingAgentWidget() {
     const [ordering, setOrdering] = useState(false);
     const [ordered, setOrdered] = useState(false);
 
+    const [addresses, setAddresses] = useState([]);
+    const [addressId, setAddressId] = useState(null);
+    const needsAddress = result?.orderData?.mode === 'buy';
+    React.useEffect(() => {
+        if (!open || !needsAddress || !token) return;
+        let active = true;
+        listAddresses(token).then(list => {
+            if (!active) return;
+            setAddresses(list);
+            setAddressId(id => list.some(a => a.id === id) ? id : list[0]?.id ?? null);
+        }).catch(() => { if (active) toast.error('Could not load delivery addresses'); });
+        return () => { active = false; };
+    }, [open, needsAddress, token]);
+
     if (!token) return null;
 
     async function handleSearch(e) {
@@ -28,6 +43,7 @@ export default function ShoppingAgentWidget() {
         setOrdered(false);
         try {
             const res = await processShoppingQuery(token, query.trim());
+            if (res.orderData) res.orderData.checkout_key = crypto.randomUUID();
             setResult(res);
             setQuery('');
         } catch (e) {
@@ -39,20 +55,24 @@ export default function ShoppingAgentWidget() {
 
     async function handlePlaceOrder() {
         if (!result?.orderData) { toast.error('No order data available'); return; }
+        if (needsAddress && !addressId) return toast.error('Select a delivery address');
+        const payload = { ...result.orderData, expected_total: result.pricing.total };
+        if (needsAddress) payload.shipping_address_id = addressId;
         setOrdering(true);
         try {
             if (result.paymentMethod === 'cod') {
-                await placeOrder(token, result.orderData);
+                await placeOrder(token, payload);
                 setOrdered(true);
                 toast.success('Order placed! 🎉');
             } else {
                 // Razorpay flow
                 await loadPayments();
                 if (!window.Razorpay) { toast.error('Razorpay not loaded'); setOrdering(false); return; }
-                const res = await placeOrder(token, result.orderData);
+                const res = await placeOrder(token, payload);
                 const oid = res?.order?.id || res?.order_id || res?.id;
                 if (!oid) { toast.error('Failed to create order'); setOrdering(false); return; }
-                const paymentOrder = await createRazorpayOrder(token, result.pricing?.total || 0, oid);
+                if (res.order.payment_status === 'completed') { setOrdered(true); return; }
+                const paymentOrder = await createRazorpayOrder(token, res.order.total, oid);
                 if (!paymentOrder?.orderId) { toast.error('Payment order creation failed'); setOrdering(false); return; }
 
                 const options = {
@@ -138,7 +158,7 @@ export default function ShoppingAgentWidget() {
                                         <div className="space-y-1 text-xs">
                                             <div className="flex justify-between">
                                                 <span className="text-muted">Book price</span>
-                                                <span className="text-white">{money(result.pricing?.bookPrice || result.pricing?.finalPrice || 0)}</span>
+                                                <span className="text-white">{money(result.pricing?.finalPrice ?? result.pricing?.bookPrice ?? 0)}</span>
                                             </div>
                                             {result.pricing?.shippingFee > 0 && (
                                                 <div className="flex justify-between">
@@ -158,24 +178,34 @@ export default function ShoppingAgentWidget() {
                                             </div>
                                         </div>
 
-                                        {result.deliveryInfo && <p className="text-xs text-muted">{result.deliveryInfo}</p>}
+                                         {needsAddress && <label className="block text-xs">Delivery address
+                                    <select value={addressId ?? ''} disabled={ordering} onChange={e => {
+                                        setAddressId(Number(e.target.value));
+                                        const key = crypto.randomUUID();
+                                        setResult(r => ({ ...r, orderData: { ...r.orderData, checkout_key: key } }));
+                                    }}>
+                                        {addresses.map(a => <option key={a.id} value={a.id}>{a.recipient}, {a.street}, {a.city} {a.zip}</option>)}
+                                    </select>
+                                    <Link to="/profile" className="underline" onClick={toggleShoppingAgent}>Manage addresses in Profile</Link>
+                                </label>}
+                                {result.deliveryInfo && <p className="text-xs text-muted">{result.deliveryInfo}</p>}
                                         {result.paymentInfo && <p className="text-xs text-muted">{result.paymentInfo}</p>}
 
                                         <button
                                             onClick={handlePlaceOrder}
-                                            disabled={ordering}
+                                            disabled={ordering || (needsAddress && !addressId)}
                                             className="w-full py-2 px-4 rounded-lg bg-brand-crimson hover:bg-brand-crimson/90 text-white text-sm font-semibold transition disabled:opacity-50"
                                         >
                                             {ordering ? 'Placing…' : result.paymentMethod === 'cod' ? 'Place Order (COD)' : 'Proceed to Payment'}
                                         </button>
-                                        <button onClick={handleReset} className="w-full text-xs text-muted hover:text-[#1a1208] transition">
+                                        <button disabled={ordering} onClick={handleReset} className="w-full text-xs text-muted hover:text-[#1a1208] transition">
                                             Try another query
                                         </button>
                                     </>
                                 ) : (
                                     <div className="text-center py-2">
                                         <p className="text-sm text-white/80">{result.message || 'Could not process request'}</p>
-                                        <button onClick={handleReset} className="mt-3 text-xs text-brand-gold hover:underline">Try again</button>
+                                        <button disabled={ordering} onClick={handleReset} className="mt-3 text-xs text-brand-gold hover:underline">Try again</button>
                                     </div>
                                 )}
                             </div>
@@ -185,7 +215,7 @@ export default function ShoppingAgentWidget() {
                             <div className="text-center py-4 space-y-2">
                                 <CheckCircle className="w-10 h-10 text-green-400 mx-auto" />
                                 <p className="text-sm font-semibold text-white">Order placed!</p>
-                                <button onClick={handleReset} className="text-xs text-brand-gold hover:underline">New order</button>
+                                <button disabled={ordering} onClick={handleReset} className="text-xs text-brand-gold hover:underline">New order</button>
                             </div>
                         )}
                     </div>
@@ -198,11 +228,11 @@ export default function ShoppingAgentWidget() {
                                 onChange={e => setQuery(e.target.value)}
                                 placeholder='e.g. "buy Harry Potter, COD"'
                                 className="flex-1 bg-brand-soft border border-black/[0.08] rounded-lg px-3 py-2 text-xs text-[#1a1208] placeholder-[rgba(92,74,48,0.45)] focus:outline-none focus:border-brand-gold/50"
-                                disabled={loading}
+                                disabled={loading || ordering}
                             />
                             <button
                                 type="submit"
-                                disabled={loading || !query.trim()}
+                                disabled={loading || ordering || !query.trim()}
                                 className="p-2 rounded-lg bg-brand-crimson text-white hover:bg-brand-crimson/90 disabled:opacity-40 transition"
                             >
                                 <Send className="w-3.5 h-3.5" />

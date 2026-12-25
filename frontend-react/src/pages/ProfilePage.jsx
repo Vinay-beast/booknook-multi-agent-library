@@ -31,9 +31,9 @@ export default function ProfilePage() {
         if (!token) return;
         getProfile(token).then(u => {
             setUser(u);
+      setAddresses(u.addresses);
             setProfile({ name: u.name || '', email: u.email || '', phone: u.phone || '', bio: u.bio || '' });
         }).catch(() => { });
-        listAddresses(token).then(setAddresses).catch(() => { });
     }, [token]);
 
     async function handleSaveProfile(e) {

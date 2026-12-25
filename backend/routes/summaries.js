@@ -13,31 +13,7 @@ const summaries = new NodeCache({ stdTTL: 600, checkperiod: 60, useClones: false
 const inFlight = new Map();
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 
-// Helper function to check book access (same as secureReader)
-async function checkBookAccess(bookId, userId) {
-    // Check orders (buy/rent)
-    const [orders] = await pool.query(`
-        SELECT o.*, oi.book_id, b.title, b.content_url, b.content_type, b.page_count, o.mode, o.rental_end
-        FROM orders o
-        JOIN order_items oi ON o.id = oi.order_id
-        JOIN books b ON oi.book_id = b.id
-        WHERE oi.book_id = ? AND o.user_id = ? AND o.payment_status = 'completed'
-        ORDER BY o.created_at DESC
-        LIMIT 1
-    `, [bookId, userId]);
-
-    // Check gifts
-    const [gifts] = await pool.query(`
-        SELECT g.*, b.title, b.content_url, b.content_type, b.page_count, 'gift' as mode, NULL as rental_end
-        FROM gifts g
-        JOIN books b ON b.id = g.book_id
-        WHERE g.book_id = ? AND g.recipient_user_id = ?
-        ORDER BY g.created_at DESC
-        LIMIT 1
-    `, [bookId, userId]);
-
-    return orders.length > 0 ? orders[0] : (gifts.length > 0 ? gifts[0] : null);
-}
+const checkBookAccess = require('../services/bookAccess');
 
 // Extract text from PDF using pdfjs-dist
 async function extractPdfText(pdfBuffer, startPage = 1, endPage = null) {
@@ -72,6 +48,8 @@ async function extractPdfText(pdfBuffer, startPage = 1, endPage = null) {
             const textContent = await page.getTextContent();
             const pageText = textContent.items.map(item => item.str).join(' ');
             fullText += `\n--- Page ${pageNum} ---\n${pageText}\n`;
+            page.cleanup();
+            if (fullText.length >= 30000) break;
         }
 
         trace(`✅ Extracted ${fullText.length} characters from ${end - start + 1} pages`);
@@ -172,16 +150,24 @@ router.post('/generate', auth, async (req, res) => {
 });
 
 async function buildSummary(access, bookId, startPage, endPage) {
-    // Fetch PDF from Azure
-    const pdfResponse = await fetch(access.content_url, { signal: AbortSignal.timeout(30000) });
-    if (!pdfResponse.ok) {
-        throw Object.assign(new Error('Failed to fetch book content'), { status: 404 });
+    const start = Number(startPage || 1);
+    const end = Number(endPage || access.page_count);
+    let extracted;
+    if (Number.isInteger(end) && end >= start && end - start < 100) {
+        const [pages] = await pool.query(`SELECT p.page_number,p.content FROM book_pages p
+            JOIN books b ON b.id=p.book_id WHERE p.book_id=? AND b.content_url=?
+            AND p.page_number BETWEEN ? AND ? ORDER BY p.page_number`,
+            [bookId, access.content_url, start, end]);
+        if (pages.length === end - start + 1 && pages.every((p, i) => p.page_number === start + i && p.content)) {
+            extracted = { text: pages.map(p => `\n--- Page ${p.page_number} ---\n${p.content}\n`).join(''),
+                totalPages: access.page_count || end, extractedPages: { start, end } };
+        }
     }
-
-    const pdfBuffer = await pdfResponse.arrayBuffer();
-
-    // Extract text from PDF
-    const extracted = await extractPdfText(pdfBuffer, startPage, endPage);
+    if (!extracted) {
+        const response = await fetch(access.content_url, { signal: AbortSignal.timeout(30000) });
+        if (!response.ok) throw Object.assign(new Error('Failed to fetch book content'), { status: 404 });
+        extracted = await extractPdfText(await response.arrayBuffer(), startPage, endPage);
+    }
 
     if (!extracted.text || extracted.text.trim().length < 100) {
         throw Object.assign(new Error('Could not extract enough text from PDF. The book may be scanned images.'), { status: 400 });

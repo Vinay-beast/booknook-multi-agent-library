@@ -2,88 +2,39 @@ const router = require('express').Router();
 const pool = require('../config/database');
 const NodeCache = require('node-cache');
 
-// Cache book listings for 60 seconds - public data doesn't change every second
-const booksCache = new NodeCache({ stdTTL: 60 });
+const booksCache = new NodeCache({ stdTTL: 60, useClones: false });
+let revision = 0;
+const ordering = new Map([
+  ['price_asc', 'price ASC, id'], ['price_desc', 'price DESC, id'],
+  ['title', 'lower(title), id']
+]);
+function remember(key, value, version) {
+  if (version === revision && booksCache.getStats().keys < 300) booksCache.set(key, value);
+}
 
-/**
- * Get all books (with pagination)
- * Optimized: uses window function for single-query count + caching
- */
-router.get('/', async (req, res) => {
+router.get(['/', '/search'], async (req, res, next) => {
   try {
-    let { page, limit } = req.query;
-    page = parseInt(page) || 1;
-    limit = parseInt(limit) || 10;
-    const offset = (page - 1) * limit;
-
-    const cacheKey = `books_p${page}_l${limit}`;
-    const cached = booksCache.get(cacheKey);
+    const query = String(req.query.query || '').trim();
+    if (req.path === '/search' && !query) return res.status(400).json({ message: 'Search query is required' });
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.min(200, Math.max(1, parseInt(req.query.limit) || 10));
+    const order = ordering.get(req.query.sort) || 'created_at DESC, id';
+    const key = JSON.stringify([query, page, limit, order]);
+    const cached = booksCache.get(key);
     if (cached) return res.json(cached);
-
-    // Single query using window function instead of two separate queries
-    const [books] = await pool.query(
-      `SELECT id, title, author, category, price, stock, description, image_url, google_books_id, created_at,
-              COUNT(*) OVER() AS total_count
-       FROM books
-       ORDER BY created_at DESC, id
-       LIMIT $1 OFFSET $2`,
-      [limit, offset]
-    );
-
-    const total = books.length > 0 ? parseInt(books[0].total_count) : 0;
-    // Remove total_count from individual book objects
-    const cleanBooks = books.map(({ total_count, ...book }) => book);
-
-    const result = { page, limit, total, books: cleanBooks };
-    booksCache.set(cacheKey, result);
-    return res.json(result);
-  } catch (err) {
-    console.error("Error fetching books:", err);
-    return res.status(500).json({ message: "Server error while fetching books" });
-  }
+    const version = revision;
+    const params = [limit, (page - 1) * limit];
+    if (query) params.push('%' + query + '%');
+    const [rows] = await pool.query(`SELECT id,title,author,category,price,stock,description,
+      image_url,google_books_id,created_at,COUNT(*) OVER()::int AS total_count FROM books
+      ${query ? 'WHERE title ILIKE $3 OR author ILIKE $3' : ''}
+      ORDER BY ${order} LIMIT $1 OFFSET $2`, params);
+    const result = { page, limit, total: rows[0]?.total_count || 0,
+      books: rows.map(({ total_count, ...book }) => book) };
+    remember(key, result, version);
+    res.json(result);
+  } catch (error) { next(error); }
 });
-
-/**
- * Search books by title/author (with pagination)
- * Optimized: select only needed columns + single-query count
- */
-router.get('/search', async (req, res) => {
-  try {
-    const { query } = req.query;
-    if (!query || query.trim().length === 0) {
-      return res.status(400).json({ message: "Search query is required" });
-    }
-    let { page, limit } = req.query;
-    page = parseInt(page) || 1;
-    limit = parseInt(limit) || 10;
-    const offset = (page - 1) * limit;
-
-    const cacheKey = `search_${query}_p${page}_l${limit}`;
-    const cached = booksCache.get(cacheKey);
-    if (cached) return res.json(cached);
-
-    const [books] = await pool.query(
-      `SELECT id, title, author, category, price, stock, description, image_url, google_books_id, created_at,
-              COUNT(*) OVER() AS total_count
-       FROM books
-       WHERE title ILIKE $1 OR author ILIKE $1
-       ORDER BY created_at DESC, id
-       LIMIT $2 OFFSET $3`,
-      [`%${query}%`, limit, offset]
-    );
-
-    const total = books.length > 0 ? parseInt(books[0].total_count) : 0;
-    const cleanBooks = books.map(({ total_count, ...book }) => book);
-
-    const result = { page, limit, total, books: cleanBooks };
-    booksCache.set(cacheKey, result);
-    return res.json(result);
-  } catch (err) {
-    console.error("Error searching books:", err);
-    return res.status(500).json({ message: "Server error while searching books" });
-  }
-});
-
 /**
  * Get single book by ID
  */
@@ -98,12 +49,13 @@ router.get('/:id', async (req, res) => {
     const cached = booksCache.get(cacheKey);
     if (cached) return res.json(cached);
 
+    const version = revision;
     const [books] = await pool.query('SELECT * FROM books WHERE id = $1', [bookId]);
     if (books.length === 0) {
       return res.status(404).json({ message: "Book not found" });
     }
 
-    booksCache.set(cacheKey, books[0]);
+    remember(cacheKey, books[0], version);
     return res.json(books[0]);
   } catch (err) {
     console.error("Error fetching book:", err);
@@ -111,5 +63,9 @@ router.get('/:id', async (req, res) => {
   }
 });
 
-router.clearCache = () => booksCache.flushAll();
+router.clearCache = () => {
+  revision++;
+  booksCache.flushAll();
+  require('./recommendations').invalidate();
+};
 module.exports = router;

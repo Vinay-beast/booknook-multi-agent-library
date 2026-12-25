@@ -7,25 +7,44 @@ const tokens = text => (text || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || []
 const keywords = text => [...new Set(tokens(text).filter(w => w.length >= 4))].slice(0, 48);
 const fields = 'b.id,b.title,b.author,b.price,b.stock,b.image_url,b.google_books_id,b.description';
 
-let recognizing = false;
-async function localOCR(buffer) {
-    if (recognizing) throw new Error('OCR busy');
-    recognizing = true;
-    let worker, timeout;
+let worker, idle, queued = 0;
+let tail = Promise.resolve();
+
+async function recognize(buffer) {
+    clearTimeout(idle);
+    let timeout;
     try {
-        const { createWorker } = require('tesseract.js');
-        const { langPath } = require('@tesseract.js-data/eng');
-        worker = await createWorker('eng', 1, { langPath, cacheMethod: 'none', errorHandler: () => {} });
+        if (!worker) {
+            const { createWorker } = require('tesseract.js');
+            const { langPath } = require('@tesseract.js-data/eng');
+            worker = await createWorker('eng', 1, { langPath, cacheMethod: 'none', errorHandler: () => {} });
+        }
         const result = await Promise.race([
             worker.recognize(buffer),
             new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('OCR timeout')), 25000); })
         ]);
         return result.data.text.trim();
+    } catch (error) {
+        await worker?.terminate().catch(() => {});
+        worker = null;
+        throw error;
     } finally {
         clearTimeout(timeout);
-        recognizing = false;
-        await worker?.terminate();
+        idle = setTimeout(() => {
+            worker?.terminate().catch(() => {});
+            worker = null;
+        }, 60000);
+        idle.unref();
     }
+}
+
+async function localOCR(buffer) {
+    if (queued >= 3) throw Object.assign(new Error('OCR busy. Retry shortly.'), { code: 'OCR_BUSY' });
+    queued++;
+    const task = tail.then(() => recognize(buffer));
+    tail = task.catch(() => {});
+    try { return await task; }
+    finally { queued--; }
 }
 
 async function readPage(buffer) {

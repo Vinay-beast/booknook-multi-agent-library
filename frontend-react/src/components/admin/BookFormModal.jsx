@@ -23,7 +23,7 @@ export default function BookFormModal({ book, onClose, onSave }) {
         try {
             const payload = { ...form, price: Number(form.price), stock: Number(form.stock) || 0 };
             const saved = book?.id ? await updateBookAdmin(token, book.id, payload) : await createBookAdmin(token, payload);
-            const bookId = saved?.id || saved?.book_id || book?.id;
+            const bookId = saved?.book?.id || saved?.id || saved?.book_id || book?.id;
             const uploads = [];
             if (coverFile && bookId) uploads.push(uploadBookCover(token, bookId, coverFile));
             if (pdfFile && bookId) uploads.push(uploadBookContent(token, bookId, pdfFile));

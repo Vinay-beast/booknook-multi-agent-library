@@ -31,6 +31,7 @@ const handleResult = result => {
     }
     // For INSERT, UPDATE, DELETE, mysql2 returns an object
     const mysqlResult = {
+        rows: result.rows,
         insertId: (result.rows && result.rows.length > 0 && result.rows[0].id !== undefined) ? result.rows[0].id : null,
         affectedRows: result.rowCount,
         changedRows: result.rowCount

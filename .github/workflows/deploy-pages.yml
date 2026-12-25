@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'frontend-react/**'
+      - 'backend/pricing.mjs'
       - 'frontend/**'
       - 'scripts/**'
       - 'package.json'

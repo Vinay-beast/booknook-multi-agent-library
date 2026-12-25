@@ -1,3 +1,4 @@
+import { unitPrice, rentalPercent } from '../../../backend/pricing.mjs';
 import React, { useState, useEffect, useCallback } from 'react';
 import { X, Star, ShoppingCart, Heart, BookOpen, Send, Trash2, Gift } from 'lucide-react';
 import toast from 'react-hot-toast';
@@ -65,7 +66,7 @@ export default function BookModal() {
             setBook(b);
             setReviews(revs || []);
             if (token) {
-                setMyReview(mr?.review || mr || null);
+                setMyReview(mr?.review ?? null);
                 setCanReview(cr?.canReview ?? cr?.can_review ?? false);
             }
         } catch (e) { toast.error('Failed to load book'); }
@@ -167,7 +168,7 @@ export default function BookModal() {
                                         <ShoppingCart className="w-3.5 h-3.5 mr-1 inline" /> Buy
                                     </button>
                                     <button onClick={() => handleBuy('rent')} className="btn-secondary text-sm py-2 px-4">
-                                        <BookOpen className="w-3.5 h-3.5 mr-1 inline" /> Rent {money(book.price * (rentDays === 60 ? 0.50 : 0.35))} · {rentDays === 60 ? '50' : '35'}%
+                                        <BookOpen className="w-3.5 h-3.5 mr-1 inline" /> Rent {money(unitPrice(book.price, 'rent', rentDays))} · {rentalPercent(rentDays)}%
                                     </button>
                                     <button onClick={handleRead} className="btn-ghost text-sm py-2 px-4">
                                         Read
@@ -261,7 +262,7 @@ export default function BookModal() {
                                                 </div>
                                                 <div className="flex items-center gap-2">
                                                     <span className="text-xs text-muted">{formatDate(r.created_at)}</span>
-                                                    {(r.user_id === user?.id || myReview) && (
+                                                    {(user && r.user_id === user.id) && (
                                                         <button onClick={deleteReviewHandler} className="p-1 text-red-400/50 hover:text-red-400 transition">
                                                             <Trash2 className="w-3.5 h-3.5" />
                                                         </button>
