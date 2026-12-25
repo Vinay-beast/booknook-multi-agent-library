@@ -140,3 +140,84 @@ test('a real payment review stays unresolved', async t => {
     assert.equal(res.body.resolved, false);
     assert.equal(res.body.escalated, true);
 });
+
+function route(name, method, path) {
+    return require('../routes/' + name).stack.find(r =>
+        r.route?.methods[method] && r.route.path === path).route.stack.at(-1).handle;
+}
+
+function response() {
+    return { status(code) { this.code = code; return this; }, json(data) { this.data = data; } };
+}
+
+test('partial profile updates preserve omitted fields and never delete the current avatar', async t => {
+    const storage = require('../config/azureStorage');
+    const remove = t.mock.method(storage, 'deleteProfilePicture', async () => {});
+    const pic = 'https://example.org/current.png';
+    const query = t.mock.method(db, 'query', async () => [{ rows: [{ id: 1, old_pic: pic, profile_pic: pic }] }]);
+    const save = route('users', 'put', '/profile');
+    const res = response();
+    await save({ user: { id: 1 }, body: { name: ' Reader ' } }, res);
+    assert.deepEqual(query.mock.calls[0].arguments[1], [1, 'Reader']);
+    assert.equal(res.data.profile_pic, pic);
+    assert.equal(res.data.old_pic, undefined);
+    assert.equal(remove.mock.callCount(), 0);
+    await save({ user: { id: 1 }, body: { bio: '' } }, res);
+    assert.deepEqual(query.mock.calls[1].arguments[1], [1, null]);
+    await save({ user: { id: 1 }, body: { profile_pic: 'invalid' } }, res);
+    assert.equal(res.code, 400);
+    assert.equal(query.mock.callCount(), 2);
+});
+
+test('first password requires Google confirmation and existing passwords require a match', async t => {
+    const change = route('users', 'put', '/password');
+    const req = { user: { id: 1 }, body: { newPassword: 'fixture' } };
+    for (const [password, code] of [[null, 401], ['existing', 400]]) {
+        const query = t.mock.method(db, 'query', async () => [[{ password }]]);
+        const res = response();
+        await change(req, res);
+        assert.equal(res.code, code);
+        assert.equal(query.mock.callCount(), 1);
+        query.mock.restore();
+    }
+});
+
+test('ranked recommendations ignore duplicate and unknown IDs and prioritize matches', async t => {
+    const books = ['a', 'b', 'c'].map(id => ({ id, title: id, author: 'A', price: 10, stock: 1 }));
+    t.mock.method(db, 'query', async sql => {
+        if (sql.includes('ILIKE ANY')) return [books.slice(0, 2)];
+        if (sql.includes('order_count')) return [books];
+        return sql.includes('SELECT id FROM books') ? [books] : [[]];
+    });
+    t.mock.method(groq, 'runAgent', async () => ({
+        keywords: ['fixture'], book_count: '3',
+        ranked_books: [
+            { book_id: 'c', final_score: '100' }, { book_id: 'unknown', final_score: 100 },
+            { book_id: 'a', final_score: '9' }, { book_id: 'a', final_score: 98 }, { book_id: 'b', final_score: '12' }
+        ]
+    }));
+    const res = response();
+    await route('recommendations', 'post', '/chat')({ body: { message: 'fixture picks' }, user: { id: 1 } }, res);
+    assert.equal(res.data.success, true);
+    assert.deepEqual(res.data.recommendations.map(b => b.id), ['b', 'a', 'c']);
+    assert.equal(res.data.recommendations[0].match_score, 12);
+});
+
+test('summaries reject reversed ranges and label provider-limited excerpts', async t => {
+    const { GoogleGenerativeAI } = require('@google/generative-ai');
+    t.mock.method(GoogleGenerativeAI.prototype, 'getGenerativeModel', () => ({
+        generateContent: async () => ({ response: { text: () => 'Summary' } })
+    }));
+    const query = t.mock.method(db, 'query', async sql => sql.includes('book_pages')
+        ? [[{ page_number: 1, content: 'word '.repeat(7000) }, { page_number: 2, content: 'Conclusion' }]]
+        : [[{ title: 'Long book', content_url: 'fixture', page_count: 2 }]]);
+    const generate = route('summaries', 'post', '/generate');
+    const req = { user: { id: 1 }, body: { bookId: 'long', startPage: 2, endPage: 1 } };
+    const invalid = response();
+    await generate(req, invalid);
+    assert.equal(invalid.code, 400);
+    assert.equal(query.mock.callCount(), 0);
+    const res = response();
+    await generate({ ...req, body: { bookId: 'long' } }, res);
+    assert.equal(res.data.pageRange, 'Pages 1 to 1 (excerpt)');
+});

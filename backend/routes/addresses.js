@@ -14,13 +14,14 @@ router.get('/', auth, async (req, res, next) => {
 
 router.post('/', auth, async (req, res, next) => {
   try {
-    const { label, recipient, street, city, state, zip } = req.body || {};
-    if (!label || !recipient || !street || !city || !state || !zip) {
+    const fields = ['label', 'recipient', 'street', 'city', 'state', 'zip'];
+    const values = fields.map(key => typeof req.body?.[key] === 'string' ? req.body[key].trim() : '');
+    if (values.some(value => !value)) {
       return res.status(400).json({ message: 'All address fields are required' });
     }
     const [r] = await pool.query(
       'INSERT INTO addresses (user_id, label, recipient, street, city, state, zip) VALUES (?,?,?,?,?,?,?)',
-      [req.user.id, label, recipient, street, city, state, zip]
+      [req.user.id, ...values]
     );
     res.status(201).json({ id: r.insertId });
   } catch (e) { next(e); }

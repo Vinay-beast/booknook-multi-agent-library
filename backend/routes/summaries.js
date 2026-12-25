@@ -12,6 +12,8 @@ const NodeCache = require('node-cache');
 const summaries = new NodeCache({ stdTTL: 600, checkperiod: 60, useClones: false });
 const inFlight = new Map();
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+const GEMINI_CHARS = 30000;
+const GROQ_CHARS = 13000;
 
 const checkBookAccess = require('../services/bookAccess');
 
@@ -41,7 +43,7 @@ async function extractPdfText(pdfBuffer, startPage = 1, endPage = null) {
         trace(`📝 Extracting text from pages ${start} to ${end}`);
 
         let fullText = '';
-
+        let lastPage = start;
         // Extract text from each page in range
         for (let pageNum = start; pageNum <= end; pageNum++) {
             const page = await pdfDoc.getPage(pageNum);
@@ -49,15 +51,16 @@ async function extractPdfText(pdfBuffer, startPage = 1, endPage = null) {
             const pageText = textContent.items.map(item => item.str).join(' ');
             fullText += `\n--- Page ${pageNum} ---\n${pageText}\n`;
             page.cleanup();
-            if (fullText.length >= 30000) break;
+            lastPage = pageNum;
+            if (fullText.length >= GEMINI_CHARS) break;
         }
 
-        trace(`✅ Extracted ${fullText.length} characters from ${end - start + 1} pages`);
+        trace(`Extracted ${fullText.length} characters from ${lastPage - start + 1} pages`);
 
         return {
             text: fullText,
             totalPages: totalPages,
-            extractedPages: { start, end }
+            extractedPages: { start, end: lastPage }
         };
     } catch (error) {
         console.error('PDF parsing error:', error.message);
@@ -67,9 +70,20 @@ async function extractPdfText(pdfBuffer, startPage = 1, endPage = null) {
     }
 }
 
-// Generate summary using Gemini
-async function generateSummary(text, bookTitle, pageRange) {
-    const prompt = `You are a helpful book summary assistant. Please provide a comprehensive summary of the following text from the book "${bookTitle}" (${pageRange}).
+function excerpt(extracted, limit) {
+    const { text, totalPages, extractedPages: { start, end } } = extracted;
+    const passage = text.slice(0, limit);
+    const lastMarker = [...passage.matchAll(/\n--- Page (\d+) ---\n/g)].at(-1);
+    const last = lastMarker ? Number(lastMarker[1]) : end;
+    const partial = text.length > limit || last < end;
+    const range = !partial && start === 1 && last === totalPages
+        ? `Full book (${totalPages} pages)`
+        : `Pages ${start} to ${last}${partial ? ' (excerpt)' : ''}`;
+    return { passage, range };
+}
+
+async function generateSummary(extracted, bookTitle) {
+    const prompt = ({ passage, range }) => `You are a helpful book summary assistant. Please provide a comprehensive summary of the following text from the book "${bookTitle}" (${range}).
 
 Your summary should include:
 1. **Main Plot/Content Summary** (2-3 paragraphs)
@@ -78,29 +92,38 @@ Your summary should include:
 4. **Themes** explored in this section
 
 Text to summarize:
-${text.substring(0, 30000)} 
+${passage}
 
 Please provide a well-structured, engaging summary that captures the essence of this content.`;
 
     try {
         const model = genAI.getGenerativeModel({ model: process.env.GEMINI_MODEL || 'gemini-2.5-flash' });
-        const result = await model.generateContent(prompt, { timeout: 30000 });
-        const response = await result.response;
-        return response.text();
+        const input = excerpt(extracted, GEMINI_CHARS);
+        const result = await model.generateContent(prompt(input), { timeout: 30000 });
+        const summary = (await result.response).text();
+        if (!summary?.trim()) throw new Error('Empty summary');
+        return { summary, pageRange: input.range };
     } catch (error) {
         console.error('Gemini summary failed', error.status || error.name);
+        const input = excerpt(extracted, GROQ_CHARS);
         const result = await require('../services/groqClient').runAgent({
             systemPrompt: 'Summarize the supplied passage. Return JSON with a single summary string.'
-        }, prompt.slice(0, 14000));
-        if (!result.summary) throw new Error('Summary providers unavailable');
-        return result.summary;
+        }, prompt(input));
+        if (typeof result?.summary !== 'string' || !result.summary.trim()) throw new Error('Summary providers unavailable');
+        return { summary: result.summary, pageRange: input.range };
     }
 }
 
 // POST /api/summaries/generate - Generate summary for a page range
 router.post('/generate', auth, async (req, res) => {
     try {
-        const { bookId, startPage, endPage } = req.body;
+        const { bookId } = req.body;
+        const startPage = Number(req.body.startPage ?? 1);
+        const endPage = req.body.endPage == null ? null : Number(req.body.endPage);
+        if (!Number.isSafeInteger(startPage) || startPage < 1 ||
+            (endPage !== null && (!Number.isSafeInteger(endPage) || endPage < startPage))) {
+            return res.status(400).json({ message: 'Select a valid page range' });
+        }
         const userId = req.user.userId || req.user.id;
 
         if (!bookId) {
@@ -113,15 +136,6 @@ router.post('/generate', auth, async (req, res) => {
         const access = await checkBookAccess(bookId, userId);
         if (!access) {
             return res.status(403).json({ message: 'You do not have access to this book' });
-        }
-
-        // Check rental expiry
-        if (access.mode === 'rent' && access.rental_end) {
-            const now = new Date();
-            const expiryDate = new Date(access.rental_end);
-            if (now > expiryDate) {
-                return res.status(403).json({ message: 'Your rental period has expired' });
-            }
         }
 
         if (!access.content_url) {
@@ -169,16 +183,11 @@ async function buildSummary(access, bookId, startPage, endPage) {
         extracted = await extractPdfText(await response.arrayBuffer(), startPage, endPage);
     }
 
-    if (!extracted.text || extracted.text.trim().length < 100) {
+    if (!extracted.text || extracted.text.replace(/\n--- Page \d+ ---\n/g, '').trim().length < 100) {
         throw Object.assign(new Error('Could not extract enough text from PDF. The book may be scanned images.'), { status: 400 });
     }
 
-    // Generate summary using Gemini
-    const pageRange = endPage
-        ? `Pages ${startPage || 1} to ${endPage}`
-        : `Full book (${extracted.totalPages} pages)`;
-
-    const summary = await generateSummary(extracted.text, access.title, pageRange);
+    const { summary, pageRange } = await generateSummary(extracted, access.title);
 
     return {
         success: true,

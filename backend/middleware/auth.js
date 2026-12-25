@@ -19,7 +19,7 @@ module.exports = async (req, res, next) => {
       return res.status(401).json({ message: 'No token, authorization denied' });
     }
 
-    const secret = process.env.JWT_SECRET || 'dev_secret';
+    const secret = process.env.JWT_SECRET;
     let decoded;
     try {
       decoded = jwt.verify(token, secret);
@@ -70,3 +70,9 @@ module.exports = async (req, res, next) => {
     return res.status(401).json({ message: 'Invalid token' });
   }
 };
+
+// A successful sign-in already loaded these fields. Reuse them for the initial parallel requests.
+module.exports.remember = ({ id, name, email, is_admin }) =>
+  userCache.set(id, { id, name, email, is_admin: !!is_admin });
+
+module.exports.invalidate = id => userCache.del(id);

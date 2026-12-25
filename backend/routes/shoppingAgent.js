@@ -173,78 +173,33 @@ If no good match exists, use: {"book_id": null, "confidence": 0, "matched_title"
 // PREPARE ORDER DATA (NOT CREATED YET)
 // ============================================
 
-async function prepareOrderData(book, mode, rentalDays = null, giftEmail = null, deliverySpeed = 'standard', paymentMethod = 'online') {
-    try {
-        const bookId = book.id;
-        const fullPrice = Number(book.price || 0);
-
-        // Validate payment method for non-buy modes
-        if ((mode === 'rent' || mode === 'gift') && paymentMethod === 'cod') {
-            paymentMethod = 'online'; // Force online for rent/gift
-            trace('⚠ COD not available for rent/gift, using online payment');
+function prepareOrderData(book, intent, paymentMethod) {
+    const mode = intent.action;
+    const rentalDays = mode === 'rent' ? (Number(intent.rental_days) > 45 ? 60 : 30) : null;
+    const deliverySpeed = mode === 'buy' ? (intent.delivery_speed || 'standard') : null;
+    const bookPrice = Number(book.price);
+    const finalPrice = unitPrice(bookPrice, mode, rentalDays);
+    const { shippingFee, codFee, etaDays } = fees(mode, deliverySpeed, paymentMethod);
+    return {
+        book: {
+            id: book.id, title: book.title, author: book.author, image_url: book.image_url,
+            price: bookPrice, stock: book.stock
+        },
+        orderData: {
+            items: [{ book_id: book.id, quantity: 1 }],
+            mode,
+            payment_method: paymentMethod === 'cod' ? 'cod' : 'razorpay',
+            rental_duration: rentalDays,
+            gift_email: mode === 'gift' ? intent.gift_email : null,
+            shipping_speed: deliverySpeed,
+            notes: 'Created via AI Shopping Agent'
+        },
+        pricing: {
+            bookPrice, finalPrice, shippingFee, codFee, rentalDays, deliverySpeed,
+            total: Number((finalPrice + shippingFee + codFee).toFixed(2)),
+            etaDays: mode === 'buy' ? etaDays : null
         }
-
-        // Validate rental days (only 30 or 60 allowed)
-        let rentalDuration = null;
-        if (mode === 'rent') {
-            rentalDuration = rentalDays || 30;
-            if (rentalDuration !== 30 && rentalDuration !== 60) {
-                // Round to nearest valid option
-                rentalDuration = rentalDuration <= 45 ? 30 : 60;
-            }
-        }
-
-        // Calculate price based on mode
-        const finalPrice = unitPrice(fullPrice, mode, rentalDuration);
-
-        // Check stock for buy mode (but DON'T reduce it yet - will reduce on payment success)
-        if (mode === 'buy') {
-            if (Number(book.stock) < 1) {
-                throw new Error('Book out of stock');
-            }
-        }
-
-        // Calculate shipping fee and ETA based on delivery speed
-        const { shippingFee, codFee, etaDays } = fees(mode, deliverySpeed, paymentMethod);
-        const total = finalPrice + shippingFee + codFee;
-
-        // Return prepared order data (NOT created in DB yet)
-        // Order will be created when user proceeds to payment
-        return {
-            book: {
-                id: book.id,
-                title: book.title,
-                author: book.author,
-                image_url: book.image_url,
-                price: fullPrice,
-                stock: book.stock
-            },
-            orderData: {
-                items: [{ book_id: bookId, quantity: 1 }],
-                mode,
-                payment_method: paymentMethod === 'cod' ? 'cod' : 'razorpay',
-                rental_duration: rentalDuration,
-                gift_email: giftEmail,
-                shipping_speed: mode === 'buy' ? (deliverySpeed || 'standard') : null,
-                notes: 'Created via AI Shopping Agent'
-            },
-            pricing: {
-                bookPrice: fullPrice,
-                finalPrice: Number(finalPrice.toFixed(2)),
-                shippingFee: shippingFee,
-                codFee: codFee,
-                total: Number(total.toFixed(2)),
-                rentalDays: rentalDuration,
-                deliverySpeed: mode === 'buy' ? (deliverySpeed || 'standard') : null,
-                etaDays: mode === 'buy' ? etaDays : null
-            },
-            paymentMethod: paymentMethod,
-            giftEmail: giftEmail
-        };
-
-    } catch (error) {
-        throw error;
-    }
+    };
 }
 
 // ============================================
@@ -296,7 +251,7 @@ router.post('/process', auth, async (req, res) => {
         trace('Intent extracted:', intent);
 
         // Validate intent
-        if (!intent.action || intent.action === 'unknown' || intent.confidence < 50) {
+        if (!['buy', 'rent', 'gift'].includes(intent?.action) || intent.confidence < 50) {
             return res.status(400).json({
                 success: false,
                 message: 'Could not understand your request. Please specify if you want to buy, rent, or gift a book.',
@@ -304,7 +259,7 @@ router.post('/process', auth, async (req, res) => {
             });
         }
 
-        if (!intent.book_query || intent.book_query.trim().length === 0) {
+        if (typeof intent.book_query !== 'string' || !intent.book_query.trim()) {
             return res.status(400).json({
                 success: false,
                 message: 'Please specify which book you want to ' + intent.action
@@ -312,7 +267,7 @@ router.post('/process', auth, async (req, res) => {
         }
 
         // Validate gift email if action is gift
-        if (intent.action === 'gift' && !intent.gift_email) {
+        if (intent.action === 'gift' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(intent.gift_email)) {
             return res.status(400).json({
                 success: false,
                 message: 'Please provide recipient email for gifting',
@@ -348,21 +303,8 @@ router.post('/process', auth, async (req, res) => {
             });
         }
 
-        // Validate rental duration
-        if (intent.action === 'rent') {
-            let days = intent.rental_days || 30;
-            if (days !== 30 && days !== 60) {
-                days = days <= 45 ? 30 : 60;
-                trace(`Rental days adjusted from ${intent.rental_days} to ${days} (only 30/60 allowed)`);
-                intent.rental_days = days;
-            }
-        }
-
-        // Validate and normalize payment method
-        let paymentMethod = 'online'; // default
-        if (intent.action === 'buy' && intent.payment_method === 'cod') {
-            paymentMethod = 'cod';
-        } else if (intent.payment_method === 'cod' && (intent.action === 'rent' || intent.action === 'gift')) {
+        const paymentMethod = intent.payment_method === 'cod' ? 'cod' : 'online';
+        if (paymentMethod === 'cod' && intent.action !== 'buy') {
             return res.status(400).json({
                 success: false,
                 message: `COD is only available for buying books. ${intent.action === 'rent' ? 'Rentals' : 'Gifts'} require online payment.`,
@@ -370,19 +312,7 @@ router.post('/process', auth, async (req, res) => {
             });
         }
 
-        // STEP 3: Prepare order data (NOT creating order yet)
-        trace('\n💳 Step 3: Preparing order data...');
-        const preparedOrder = await prepareOrderData(
-            book,
-            intent.action,
-            intent.rental_days,
-            intent.gift_email,
-            intent.delivery_speed,
-            paymentMethod
-        );
-
-        trace('Order prepared (not created yet)');
-
+        const preparedOrder = prepareOrderData(book, intent, paymentMethod);
         // STEP 4: Generate friendly response
         let message = '';
         let deliveryInfo = '';

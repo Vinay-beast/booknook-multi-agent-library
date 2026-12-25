@@ -17,11 +17,11 @@ router.get(['/:bookId', '/pdf/:bookId'], async (req, res) => {
 
         // Verify token and get user
         const jwt = require('jsonwebtoken');
-        const secret = process.env.JWT_SECRET || 'dev_secret';
+        const secret = process.env.JWT_SECRET;
         let decoded;
         try {
             decoded = jwt.verify(token, secret);
-        } catch (err) {
+        } catch {
             return res.status(401).json({ message: 'Invalid token' });
         }
 
@@ -39,15 +39,6 @@ router.get(['/:bookId', '/pdf/:bookId'], async (req, res) => {
         }
 
         trace(`Access granted: content_url=${order.content_url ? 'exists' : 'missing'}, mode=${order.mode}`);
-
-        // Check rental expiry
-        if (order.mode === 'rent' && order.rental_end) {
-            const now = new Date();
-            const expiryDate = new Date(order.rental_end);
-            if (now > expiryDate) {
-                return res.status(403).json({ message: 'Your rental period has expired' });
-            }
-        }
 
         if (!order.content_url) {
             trace(`No content URL found for book ${bookId}`);

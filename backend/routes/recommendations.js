@@ -1,3 +1,4 @@
+const { realOrder } = require('../services/orderSql');
 const trace = require('../services/log');
 // backend/routes/recommendations.js
 // TRUE MULTI-AGENT AI RECOMMENDATION SYSTEM
@@ -175,21 +176,16 @@ async function searchBooksByCategory(category, limit = 20) {
 async function searchBooksByKeywords(keywords, limit = 20) {
     if (!keywords || keywords.length === 0) return [];
 
-    const conditions = keywords.map(() =>
-        '(LOWER(title) LIKE LOWER(?) OR LOWER(description) LIKE LOWER(?) OR LOWER(author) LIKE LOWER(?) OR LOWER(category) LIKE LOWER(?))'
-    ).join(' OR ');
-
-    const params = keywords.flatMap(kw => [`%${kw}%`, `%${kw}%`, `%${kw}%`, `%${kw}%`]);
-    params.push(limit);
-
+    const patterns = keywords.map(kw => `%${kw}%`);
     const [books] = await pool.query(`
         SELECT id, title, author, category, price, stock, page_count, 
                description, image_url, created_at
         FROM books 
-        WHERE stock > 0 AND (${conditions})
+        WHERE stock > 0 AND (title ILIKE ANY($1::text[]) OR description ILIKE ANY($1::text[])
+            OR author ILIKE ANY($1::text[]) OR category ILIKE ANY($1::text[]))
         ORDER BY created_at DESC
-        LIMIT ?
-    `, params);
+        LIMIT $2
+    `, [patterns, limit]);
     return books;
 }
 
@@ -203,8 +199,7 @@ async function getUserPurchaseHistory(userId) {
         FROM orders o
         JOIN order_items oi ON o.id = oi.order_id
         JOIN books b ON oi.book_id = b.id
-        WHERE o.user_id = ? AND o.payment_status = 'completed' AND o.status <> 'Cancelled'
-          AND NOT starts_with(coalesce(o.razorpay_payment_id,''),'pay_DEMO_')
+        WHERE o.user_id = ? AND o.payment_status = 'completed' AND ${realOrder}
         ORDER BY o.created_at DESC
         LIMIT 20
     `, [userId]);
@@ -218,8 +213,7 @@ async function getPopularBooks(limit = 10) {
                coalesce(sales.n,0) AS order_count,coalesce(r.avg_rating,0) AS avg_rating,coalesce(r.n,0) AS review_count
         FROM books b
         LEFT JOIN (SELECT oi.book_id,count(*) n FROM order_items oi JOIN orders o ON o.id=oi.order_id
-                 WHERE o.payment_status='completed' AND o.status <> 'Cancelled'
-                 AND NOT starts_with(coalesce(o.razorpay_payment_id,''),'pay_DEMO_') GROUP BY oi.book_id) sales ON sales.book_id=b.id
+                 WHERE o.payment_status='completed' AND ${realOrder} GROUP BY oi.book_id) sales ON sales.book_id=b.id
         LEFT JOIN (SELECT book_id,avg(rating) avg_rating,count(*) n FROM reviews GROUP BY book_id) r ON r.book_id=b.id
         WHERE b.stock>0 ORDER BY order_count DESC, avg_rating DESC, b.created_at DESC
         LIMIT ?
@@ -240,38 +234,39 @@ async function getBookRatings(bookIds) {
         GROUP BY book_id
     `, [bookIds]);
 
-    const ratingsMap = {};
-    ratings.forEach(r => {
-        ratingsMap[r.book_id] = {
-            avg_rating: r.avg_rating,
-            review_count: r.review_count
+    return Object.fromEntries(ratings.map(r => [r.book_id, {
+        avg_rating: Number(r.avg_rating), review_count: Number(r.review_count)
+    }]));
+}
+
+function filterBooks(books, { max_price, min_pages, max_pages }) {
+    return books.filter(book => (!max_price || Number(book.price) <= Number(max_price))
+        && (!min_pages || (book.page_count || 200) >= min_pages)
+        && (!max_pages || (book.page_count || 200) <= max_pages));
+}
+
+// Only catalog candidates can be returned, even if the model repeats IDs or invents one.
+function rankedSelection(books, rows, count) {
+    const scores = new Map();
+    for (const row of Array.isArray(rows) ? rows : []) {
+        if (row?.book_id == null) continue;
+        const id = String(row.book_id);
+        const score = Number(row.final_score);
+        if (!Number.isFinite(score) || scores.has(id)) continue;
+        scores.set(id, { score: Math.min(100, Math.max(0, score)), reason: row.reason });
+    }
+    return books.map(book => {
+        const rank = scores.get(String(book.id));
+        return {
+            ...book,
+            match_score: rank?.score ?? (book.isMatched ? 75 : 60),
+            recommendation_reason: typeof rank?.reason === 'string' && rank.reason.trim()
+                ? rank.reason : book.isMatched ? 'Matches your search criteria' : 'Popular recommendation'
         };
-    });
-    return ratingsMap;
+    }).sort((a, b) => Number(b.isMatched) - Number(a.isMatched)
+        || Number(scores.has(String(b.id))) - Number(scores.has(String(a.id)))
+        || b.match_score - a.match_score).slice(0, count);
 }
-
-function filterBooks(books, filters) {
-    let filtered = [...books];
-
-    if (filters.max_price) {
-        filtered = filtered.filter(b => b.price <= filters.max_price);
-    }
-    if (filters.min_pages) {
-        filtered = filtered.filter(b => (b.page_count || 200) >= filters.min_pages);
-    }
-    if (filters.max_pages) {
-        filtered = filtered.filter(b => (b.page_count || 200) <= filters.max_pages);
-    }
-
-    return filtered;
-}
-
-// NOTE: Synonym expansion is now handled by the AI agents (INTENT and MOOD agents)
-// They generate expanded keywords with synonyms and related terms automatically
-
-// ============================================
-// MULTI-AGENT ORCHESTRATION
-// ============================================
 
 const recommendations = new Map();
 const pending = new Map();
@@ -302,7 +297,6 @@ async function recommend(userQuery, userId) {
     trace(`👤 User ID: ${userId || 'anonymous'}`);
     trace('═'.repeat(60));
 
-    const agentOutputs = {};
     const startTime = Date.now();
 
     try {
@@ -312,7 +306,6 @@ async function recommend(userQuery, userId) {
             callGroqAgent('INTENT', userQuery),
             getUserPurchaseHistory(userId)
         ]);
-        agentOutputs.intent = intentResult;
 
         async function analyzeHistory() {
             if (!purchaseHistory?.length) {
@@ -330,18 +323,15 @@ async function recommend(userQuery, userId) {
             callGroqAgent('MOOD', userQuery, moodContext),
             analyzeHistory()
         ]);
-        agentOutputs.history = history;
-        agentOutputs.mood = moodResult;
 
         // ========== AGENT 4: Search Strategy ==========
         trace('\n🔍 PHASE 4: Search Strategy');
         const searchContext = `
 Intent: ${JSON.stringify(intentResult)}
-User History: ${JSON.stringify(agentOutputs.history)}
+User History: ${JSON.stringify(history)}
 Mood Analysis: ${JSON.stringify(moodResult)}`;
 
         const searchResult = await callGroqAgent('SEARCH', userQuery, searchContext);
-        agentOutputs.search = searchResult;
 
         // ========== Execute Database Search ==========
         trace('\n💾 PHASE 5: Database Search');
@@ -353,7 +343,7 @@ Mood Analysis: ${JSON.stringify(moodResult)}`;
         ]);
         const candidates = new Map();
         for (const book of [...genreBooks, ...keywordBooks]) candidates.set(book.id, book);
-        const requestedCount = Math.min(Math.max(intentResult.book_count || 5, 1), 10);
+        const requestedCount = Math.min(10, Math.max(1, Number.parseInt(intentResult.book_count, 10) || 5));
         const filters = {
             max_price: intentResult.max_budget,
             min_pages: moodResult.page_count_suggestion?.min,
@@ -365,7 +355,8 @@ Mood Analysis: ${JSON.stringify(moodResult)}`;
             const popular = await getPopularBooks(requestedCount + 5);
             books.push(...filterBooks(popular, filters).filter(b => !candidates.has(b.id)));
         }
-        trace(`   📚 After filtering: ${books.length} books`);
+        const booksSearched = books.length;
+        books = books.slice(0, 15);
         if (!books.length) return { success: true, recommendations: [], message: 'No available books match those preferences.' };
 
         // ========== Get Ratings for Books ==========
@@ -382,11 +373,10 @@ Mood Analysis: ${JSON.stringify(moodResult)}`;
             isMatched: matchedBookIds.has(b.id) // Mark if book matched the query
         }));
         trace(`   ⭐ Added ratings for ${Object.keys(ratingsMap).length} books`);
-        trace(`   🎯 ${matchedBooks.length} books matched query, ${books.length - matchedBooks.length} are fallback`);
 
         // ========== AGENT 5: Ranking ==========
         trace('\n📊 PHASE 6: Ranking');
-        const booksForRanking = books.slice(0, 15).map(b => ({
+        const booksForRanking = books.map(b => ({
             id: b.id,
             title: b.title,
             author: b.author,
@@ -403,10 +393,10 @@ Mood Analysis: ${JSON.stringify(moodResult)}`;
 User Query: "${userQuery}"
 Intent: ${JSON.stringify(intentResult)}
 Mood: ${JSON.stringify(moodResult)}
-User Preferences: ${JSON.stringify(agentOutputs.history)}
+User Preferences: ${JSON.stringify(history)}
 
 Books to rank (includes ratings and reviews):
-${JSON.stringify(booksForRanking, null, 2)}
+${JSON.stringify(booksForRanking)}
 
 IMPORTANT: 
 1. Books with "isMatched": true are directly relevant to the user's query - PRIORITIZE these books
@@ -419,67 +409,7 @@ IMPORTANT:
             'Rank these books based on how well they match the user preferences',
             rankingContext
         );
-        agentOutputs.ranking = rankingResult;
-
-        // ========== Get Top Ranked Books ==========
-        // Use book_count from intent (already defined earlier)
-        trace(`   📚 User requested ${requestedCount} book(s)`);
-
-        let finalBooks = [];
-
-        if (rankingResult.ranked_books && rankingResult.ranked_books.length > 0) {
-            // Sort by ranking agent's scores, but boost matched books
-            const rankedBooks = rankingResult.ranked_books
-                .map(r => {
-                    const book = books.find(b => b.id === r.book_id);
-                    return {
-                        ...r,
-                        isMatched: book?.isMatched || false,
-                        // Boost matched books by adding 50 to their score for sorting priority
-                        sortScore: (r.final_score || 0) + (book?.isMatched ? 50 : 0)
-                    };
-                })
-                .sort((a, b) => b.sortScore - a.sortScore)
-                .slice(0, requestedCount);
-
-            // Get full book details in ranked order
-            for (const rankInfo of rankedBooks) {
-                const book = books.find(b => b.id === rankInfo.book_id);
-                if (book) {
-                    finalBooks.push({
-                        ...book,
-                        match_score: rankInfo.final_score || 80,
-                        recommendation_reason: rankInfo.reason || (book.isMatched ? 'Matches your search criteria' : 'Popular recommendation')
-                    });
-                }
-            }
-        }
-
-        // Fallback if ranking didn't work - prioritize matched books
-        if (finalBooks.length < requestedCount) {
-            trace(`   ⚠️ Ranking returned ${finalBooks.length} books, using fallback to fill ${requestedCount - finalBooks.length} slots`);
-            const existingIds = new Set(finalBooks.map(b => b.id));
-
-            // First, add remaining matched books
-            for (const book of books.filter(b => b.isMatched && !existingIds.has(b.id))) {
-                if (finalBooks.length >= requestedCount) break;
-                finalBooks.push({
-                    ...book,
-                    match_score: 75,
-                    recommendation_reason: 'Matches your search criteria'
-                });
-            }
-
-            // Then, add fallback books if still needed
-            for (const book of books.filter(b => !b.isMatched && !existingIds.has(b.id))) {
-                if (finalBooks.length >= requestedCount) break;
-                finalBooks.push({
-                    ...book,
-                    match_score: 60,
-                    recommendation_reason: 'Popular recommendation'
-                });
-            }
-        }
+        const finalBooks = rankedSelection(books, rankingResult?.ranked_books, requestedCount);
 
         // ========== AGENT 6: Coordinator (Final Response) ==========
         trace('\n🤖 PHASE 7: Generating Response');
@@ -488,7 +418,7 @@ User Query: "${userQuery}"
 
 Agent Outputs:
 - Intent Agent found: genre="${intentResult.genre}", mood="${intentResult.mood}", budget=${intentResult.max_budget}
-- History Agent found: ${agentOutputs.history.recommendation_strategy || 'No history'}
+- History Agent found: ${history.recommendation_strategy || 'No history'}
 - Mood Expert suggests: ${moodResult.book_characteristics || 'general recommendations'}
 - Ranking Agent selected ${finalBooks.length} top books
 
@@ -499,7 +429,6 @@ ${finalBooks.map((b, i) => `${i + 1}. "${b.title}" by ${b.author} (₹${b.price}
             'Generate a friendly response explaining these recommendations',
             coordinatorContext
         );
-        agentOutputs.coordinator = coordinatorResult;
 
         // ========== Final Output ==========
         const endTime = Date.now();
@@ -537,8 +466,8 @@ ${finalBooks.map((b, i) => `${i + 1}. "${b.title}" by ${b.author} (₹${b.price}
                 },
                 history: {
                     agent: AGENTS.HISTORY.name,
-                    favorite_genres: agentOutputs.history.favorite_genres,
-                    strategy: agentOutputs.history.recommendation_strategy
+                    favorite_genres: history.favorite_genres,
+                    strategy: history.recommendation_strategy
                 },
                 mood: {
                     agent: AGENTS.MOOD.name,
@@ -548,10 +477,7 @@ ${finalBooks.map((b, i) => `${i + 1}. "${b.title}" by ${b.author} (₹${b.price}
                 ranking: {
                     agent: AGENTS.RANKING.name,
                     books_evaluated: booksForRanking.length,
-                    top_scores: rankingResult.ranked_books?.slice(0, 3).map(r => ({
-                        title: books.find(b => b.id === r.book_id)?.title,
-                        score: r.final_score
-                    }))
+                    top_scores: finalBooks.slice(0, 3).map(b => ({ title: b.title, score: b.match_score }))
                 },
                 coordinator: {
                     agent: AGENTS.COORDINATOR.name,
@@ -562,7 +488,7 @@ ${finalBooks.map((b, i) => `${i + 1}. "${b.title}" by ${b.author} (₹${b.price}
             debug: {
                 totalAgentCalls: purchaseHistory?.length ? 6 : 5,
                 processingTimeMs: endTime - startTime,
-                booksSearched: books.length,
+                booksSearched,
                 booksRecommended: finalBooks.length
             }
         };

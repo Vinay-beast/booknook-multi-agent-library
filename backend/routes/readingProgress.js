@@ -5,6 +5,11 @@ const auth = require('../middleware/auth');
 // Get all reading progress for current user (for "Continue Reading" section)
 router.get('/', auth, async (req, res) => {
     try {
+        if (req.query.view === 'library') {
+            const [progress] = await pool.query(
+                'SELECT book_id, current_page, total_pages FROM reading_progress WHERE user_id = ?', [req.user.id]);
+            return res.json(progress);
+        }
         const [rows] = await pool.query(
             `SELECT rp.*, b.title, b.author, b.image_url, b.cover
              FROM reading_progress rp
@@ -43,14 +48,15 @@ router.get('/:bookId', auth, async (req, res) => {
 
 // Save/update reading progress
 router.post('/', auth, async (req, res) => {
-    const { book_id, current_page, total_pages } = req.body;
+    const { book_id } = req.body;
+    const current_page = Number(req.body.current_page);
+    const total_pages = Number(req.body.total_pages);
 
-    if (!book_id || current_page === undefined || total_pages === undefined) {
-        return res.status(400).json({ message: 'Missing required fields' });
+    if (!book_id || !Number.isInteger(total_pages) || total_pages < 1 || total_pages > 2147483647 ||
+        !Number.isInteger(current_page) || current_page < 1 || current_page > total_pages) {
+        return res.status(400).json({ message: 'Invalid book or page range' });
     }
-
-    if (!(Number(total_pages) > 0)) return res.status(400).json({ message: "Invalid page count" });
-    const progress_percent = Math.min(100, Math.round((current_page / total_pages) * 100 * 100) / 100);
+    const progress_percent = Math.round(current_page / total_pages * 10000) / 100;
 
     try {
         await pool.query(

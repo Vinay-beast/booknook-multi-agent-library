@@ -19,7 +19,7 @@ try {
 
 /**
  * POST /api/indexing/run
- * Run the full indexing pipeline (processes all PDFs in blob storage)
+ * Run the full indexing pipeline (processes all PDFs in the catalog)
  */
 router.post('/run', auth, admin, async (req, res) => {
     try {

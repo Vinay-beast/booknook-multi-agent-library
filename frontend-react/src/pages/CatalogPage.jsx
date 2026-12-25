@@ -1,6 +1,6 @@
 import useRatings from '../hooks/useRatings';
-import React, { useState, useEffect, useRef } from 'react';
-import { Search, X, Filter, ChevronDown, SlidersHorizontal, Bot, Sparkles } from 'lucide-react';
+import { useState, useEffect } from 'react';
+import { Search, X, ChevronDown, Bot, Sparkles } from 'lucide-react';
 import useStore from '../store/useStore';
 import { getBooks, searchBooks } from '../lib/api';
 import BookCard from '../components/BookCard';
@@ -10,14 +10,16 @@ const PAGE_SIZE = 24;
 export default function CatalogPage() {
     const toggleShoppingAgent = useStore(s => s.toggleShoppingAgent);
     const toggleAiChat = useStore(s => s.toggleAiChat);
+    const panel = useStore(s => s.panel);
     const [books, setBooks] = useState([]);
     const ratings = useRatings(books);
     const [query, setQuery] = useState('');
     const [page, setPage] = useState(1);
     const [total, setTotal] = useState(0);
     const [loading, setLoading] = useState(true);
+    const [failed, setFailed] = useState(false);
+    const [retry, setRetry] = useState(0);
     const [sortBy, setSortBy] = useState('default');
-    const searchInputRef = useRef(null);
     const [search, setSearch] = useState('');
     const totalPages = Math.ceil(total / PAGE_SIZE);
 
@@ -34,98 +36,82 @@ export default function CatalogPage() {
         const controller = new AbortController();
         const { signal } = controller;
         setLoading(true);
-    const pending = search ? searchBooks(search, page, PAGE_SIZE, signal, sortBy)
-      : getBooks(page, PAGE_SIZE, signal, false, sortBy);
+        setFailed(false);
+        const pending = search ? searchBooks(search, page, PAGE_SIZE, signal, sortBy)
+            : getBooks(page, PAGE_SIZE, signal, false, sortBy);
         pending.then(res => {
             if (signal.aborted) return;
-            setBooks(res.books || []);
-            setTotal(res.total ?? (res.books?.length || 0));
+            if (!res.books.length && page > 1) { setPage(1); return; }
+            setBooks(res.books);
+            setTotal(res.total);
         }).catch(() => {
-            if (!signal.aborted) { setBooks([]); setTotal(0); }
+            if (!signal.aborted) { setFailed(true); setBooks([]); setTotal(0); }
         }).finally(() => { if (!signal.aborted) setLoading(false); });
         return () => controller.abort();
-    }, [search, page, sortBy]);
+    }, [search, page, sortBy, retry]);
 
 
     return (
-        <div className="max-w-7xl mx-auto px-4 py-8">
-            {/* Header */}
+        <div className="page">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
                 <div>
-                    <h1 className="text-3xl font-bold" style={{ fontFamily: 'Inter, sans-serif', color: '#1a1208' }}>Book Catalog</h1>
-                    {total > 0 && <p className="text-muted mt-1 text-sm">{total} books available</p>}
+                    <h1 className="text-4xl">Book catalog</h1>
+                    {total > 0 && <p className="text-muted mt-1 text-sm">{total} {total === 1 ? 'book' : 'books'} available</p>}
                 </div>
-
-                <div className="flex items-center gap-2 flex-wrap justify-end">
-                    {/* Agent buttons */}
-                    <button
-                        onClick={toggleShoppingAgent}
-                        className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition"
-                        style={{ background: 'rgba(160,120,48,0.12)', color: '#a07830', border: '1px solid rgba(160,120,48,0.22)' }}
-                    >
-                        <Bot className="w-4 h-4" /> Shopping Agent
+                <div className="grid grid-cols-2 gap-2 sm:flex">
+                    <button onClick={toggleShoppingAgent} data-widget-trigger aria-expanded={panel === 'shopping'}
+                        className="btn-secondary gap-1 px-1 sm:px-4 text-xs sm:text-sm">
+                        <Bot size={17} /> Shopping agent
                     </button>
-                    <button
-                        onClick={toggleAiChat}
-                        className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition"
-                        style={{ background: 'rgba(184,92,74,0.10)', color: '#b85c4a', border: '1px solid rgba(184,92,74,0.22)' }}
-                    >
-                        <Sparkles className="w-4 h-4" /> Recommendations
+                    <button onClick={toggleAiChat} data-widget-trigger aria-expanded={panel === 'chat'}
+                        className="btn-primary gap-1 px-1 sm:px-4 text-xs sm:text-sm">
+                        <Sparkles size={16} /> Recommendations
                     </button>
-
-                    {/* Sort */}
-                    <div className="relative">
-                        <select
-                            value={sortBy}
-                            onChange={e => { setSortBy(e.target.value); setPage(1); }}
-                            className="appearance-none rounded-lg pl-3 pr-8 py-2 text-sm cursor-pointer focus:outline-none transition"
-                            style={{ fontFamily: 'Inter, sans-serif', background: '#faf8f4', border: '1px solid rgba(160,120,48,0.28)', color: '#2a1f14' }}
-                            onFocus={e => e.target.style.borderColor = '#a07830'}
-                            onBlur={e => e.target.style.borderColor = 'rgba(160,120,48,0.28)'}
-                        >
-                            <option value="default">Default</option>
-                            <option value="price_asc">Price: Low to High</option>
-                            <option value="price_desc">Price: High to Low</option>
-                            <option value="title">Title A–Z</option>
-                        </select>
-                        <ChevronDown className="absolute right-2 top-1/2 -translate-y-1/2 w-4 h-4 text-[#8a7560] pointer-events-none" />
-                    </div>
                 </div>
             </div>
-
-            {/* Search */}
-            <div className="relative mb-6">
-                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-white/30" />
-                <input
-                    ref={searchInputRef}
-                    type="text"
-                    value={query}
-                    onChange={e => setQuery(e.target.value)}
-                    className="w-full bg-brand-panel border border-white/10 rounded-xl pl-10 pr-10 py-3 text-white placeholder-white/30 focus:outline-none focus:border-brand-gold/40 transition"
-                    placeholder="Search books by title or author..."
-                />
-                {query && (
-                    <button onClick={() => setQuery('')} className="absolute right-3 top-1/2 -translate-y-1/2 p-1 transition" style={{ color: '#8a7560' }} onMouseEnter={e => e.currentTarget.style.color = '#1a1208'} onMouseLeave={e => e.currentTarget.style.color = '#8a7560'}>
-                        <X className="w-4 h-4" />
-                    </button>
-                )}
+            <div className="grid sm:grid-cols-[1fr_auto] gap-2 mb-6">
+                <div className="relative">
+                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-muted" />
+                    <input aria-label="Search books" value={query} onChange={e => setQuery(e.target.value)}
+                        className="field px-10" placeholder="Search by title or author" />
+                    {query && (
+                        <button aria-label="Clear search" onClick={() => setQuery('')} className="icon-btn absolute right-1 top-1/2 -translate-y-1/2">
+                            <X />
+                        </button>
+                    )}
+                </div>
+                <div className="relative">
+                    <select aria-label="Sort books" value={sortBy} onChange={e => { setSortBy(e.target.value); setPage(1); }}
+                        className="field appearance-none pr-9 cursor-pointer">
+                        <option value="default">Default order</option>
+                        <option value="price_asc">Price low to high</option>
+                        <option value="price_desc">Price high to low</option>
+                        <option value="title">Title A–Z</option>
+                    </select>
+                    <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted pointer-events-none" />
+                </div>
             </div>
 
             {/* Grid */}
             {loading ? (
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3 sm:gap-5">
                     {Array.from({ length: 18 }).map((_, i) => (
                         <div key={i} className="skeleton aspect-[2/3]" />
                     ))}
                 </div>
+            ) : failed ? (
+                <div className="text-center py-20" role="alert">
+                    <p className="text-muted mb-3">Couldn’t load the catalog.</p>
+                    <button className="btn-secondary" onClick={() => setRetry(n => n + 1)}>Retry</button>
+                </div>
             ) : books.length === 0 ? (
                 <div className="text-center py-24">
-                    <Search className="w-12 h-12 text-white/10 mx-auto mb-3" />
+                    <Search className="w-12 h-12 text-muted mx-auto mb-3" />
                     <p className="text-muted">No books found{query ? ` for "${query}"` : ''}</p>
                     {query && <button onClick={() => setQuery('')} className="btn-ghost mt-3 text-sm">Clear search</button>}
                 </div>
             ) : (
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3 sm:gap-5">
                     {books.map(book => (
                         <BookCard key={book.id} book={book} rating={ratings[book.id]?.avgRating} catalogMode />
                     ))}
@@ -134,11 +120,11 @@ export default function CatalogPage() {
 
             {/* Pagination */}
             {totalPages > 1 && (
-                <div className="flex items-center justify-center gap-2 mt-10">
+                <div className="flex items-center justify-center gap-1 mt-10">
                     <button
                         onClick={() => setPage(p => Math.max(1, p - 1))}
                         disabled={page === 1}
-                        className="btn-ghost text-sm py-2 px-4 disabled:opacity-40"
+                        className="btn-ghost text-xs sm:text-sm py-2 px-1 sm:px-4 disabled:opacity-40"
                     >
                         ← Prev
                     </button>
@@ -148,9 +134,9 @@ export default function CatalogPage() {
                             const start = Math.max(1, Math.min(page - 2, totalPages - count + 1));
                             return Array.from({ length: count }, (_, i) => start + i).map(p => (
                                 <button
-                                    key={p}
+                                    key={p} aria-current={page === p ? 'page' : undefined}
                                     onClick={() => setPage(p)}
-                                    className={`w-9 h-9 rounded-lg text-sm transition ${p === page ? 'bg-brand-gold text-white font-bold' : 'hover:bg-[rgba(160,120,48,0.10)]'}`}
+                                    className={`w-7 sm:w-9 h-9 rounded-lg text-sm transition ${p === page ? 'bg-brand-rust text-white font-bold' : 'hover:bg-[rgba(153,62,33,0.10)]'}`}
                                     style={p !== page ? { color: '#5c4a30' } : {}}
                                 >
                                     {p}
@@ -161,7 +147,7 @@ export default function CatalogPage() {
                     <button
                         onClick={() => setPage(p => Math.min(totalPages, p + 1))}
                         disabled={page === totalPages}
-                        className="btn-ghost text-sm py-2 px-4 disabled:opacity-40"
+                        className="btn-ghost text-xs sm:text-sm py-2 px-1 sm:px-4 disabled:opacity-40"
                     >
                         Next →
                     </button>

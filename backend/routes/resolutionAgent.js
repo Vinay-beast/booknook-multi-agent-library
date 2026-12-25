@@ -1,3 +1,4 @@
+const { effectiveStatus } = require('../services/orderSql');
 const trace = require('../services/log');
 // backend/routes/resolutionAgent.js
 // MULTI-AGENT RESOLUTION & SUPPORT SYSTEM
@@ -98,10 +99,10 @@ async function getUserOrders(userId, filters = {}) {
     const [rows] = await pool.query(`
         SELECT recent.*, details.book_titles, details.book_ids
         FROM (
-            SELECT id, mode, total, status, created_at, payment_status, payment_method,
+            SELECT id, mode, total, ${effectiveStatus} AS status, created_at, payment_status, payment_method,
                    delivery_eta, shipping_speed, rental_end, razorpay_payment_id, razorpay_order_id,
                    row_number() OVER (ORDER BY created_at,id)::int AS user_order_number
-            FROM orders WHERE user_id=? AND (payment_status='completed' OR payment_status IS NULL)
+            FROM orders o WHERE user_id=? AND (payment_status='completed' OR payment_status IS NULL)
             ORDER BY created_at DESC,id DESC LIMIT ?
         ) recent
         CROSS JOIN LATERAL (
@@ -262,7 +263,7 @@ Urgency: ${intentResult.urgency}
 
         res.json(response);
 
-    } catch (error) {
+    } catch {
         try {
             const failed = /payment|refund|charged|failed/i.test(req.body.query || '');
             const rows = failed ? await getFailedPaymentOrders(req.user.id) : await getUserOrders(req.user.id, { limit: 3 });
@@ -444,7 +445,7 @@ router.post('/resolve-payment/:orderId', auth, async (req, res) => {
 router.get('/order-status/:orderId', auth, async (req, res) => {
     try {
         const [orders] = await pool.query(`
-            SELECT o.id, o.mode, o.total, o.status, o.created_at, o.payment_status, o.payment_method,
+            SELECT o.id, o.mode, o.total, ${effectiveStatus} AS status, o.created_at, o.payment_status, o.payment_method,
                o.delivery_eta, o.shipping_speed, o.rental_end, o.razorpay_payment_id, o.razorpay_order_id,
                    CASE WHEN o.payment_status='completed' OR o.payment_status IS NULL THEN
                        (SELECT count(*)::int FROM orders p WHERE p.user_id=o.user_id
@@ -465,13 +466,16 @@ router.get('/order-status/:orderId', auth, async (req, res) => {
         const order = orders[0];
         let etaMessage = '';
 
-        if (order.delivery_eta) {
+        if (order.status === 'Delivered') {
+            etaMessage = 'Your order has been delivered!';
+        } else if (order.status !== 'Cancelled' && order.mode === 'buy' && order.delivery_eta &&
+            (!order.payment_status || order.payment_status === 'completed')) {
             const now = new Date();
             const eta = new Date(order.delivery_eta);
             const daysLeft = Math.ceil((eta - now) / (1000 * 60 * 60 * 24));
 
             if (daysLeft <= 0) {
-                etaMessage = 'Your order has been delivered!';
+                etaMessage = 'Delivery estimate has passed.';
             } else if (daysLeft === 1) {
                 etaMessage = 'Arriving tomorrow!';
             } else {

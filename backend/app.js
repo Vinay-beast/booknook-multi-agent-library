@@ -57,7 +57,7 @@ app.use((req, res, next) => {
     if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
         res.once('finish', () => {
             if (res.statusCode < 400 && path.startsWith('/api/reviews/') && path !== '/api/reviews/ratings/bulk') require('./routes/recommendations').invalidate();
-            if (res.statusCode < 400 && /^\/api\/(admin\/(books|orders\/unpaid)|google-books|book-content|orders)\b/.test(path)) {
+            if (res.statusCode < 400 && /^\/api\/(admin\/(books|orders)|google-books|book-content|orders)\b/.test(path)) {
                 require('./routes/books').clearCache();
             }
         });
@@ -72,7 +72,7 @@ app.get('/api/health', async (req, res) => {
         status: 'ok', db: !!r.length, timestamp: new Date().toISOString(),
         revision, buildCheck: buildCheck && { checkedAt: buildCheck.checkedAt, services: buildCheck.services }
     });
-  } catch (e) {
+  } catch {
     res.status(500).json({ status: 'down', revision });
   }
 });

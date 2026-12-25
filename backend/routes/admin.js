@@ -1,9 +1,9 @@
-// backend/routes/admin.js
+const { effectiveStatus } = require('../services/orderSql');
 const router = require('express').Router();
 const pool = require('../config/database');
 const auth = require('../middleware/auth');
 const adminOnly = require('../middleware/admin');
-const { v4: uuidv4 } = require('uuid');
+const { randomUUID } = require('node:crypto');
 
 router.use(auth, adminOnly);
 
@@ -17,10 +17,10 @@ router.get('/page/:kind', async (req, res, next) => {
     if (kind === 'orders') {
         const status = req.query.status || 'all';
         params.push('%' + (req.query.search || '') + '%', status);
-        sql = `SELECT o.id,o.total,o.status,o.created_at,o.payment_status,o.review_requested_at,u.name AS user_name,u.email,
+        sql = `SELECT o.id,o.total,${effectiveStatus} AS status,o.created_at,o.payment_status,o.review_requested_at,u.name AS user_name,u.email,
             count(*) OVER()::int AS matches FROM orders o JOIN users u ON u.id=o.user_id
             WHERE (o.id::text LIKE $3 OR u.name ILIKE $3 OR u.email ILIKE $3)
-            AND ($4='all' OR ($4='review' AND o.review_requested_at IS NOT NULL AND o.payment_status <> 'completed') OR ($4='paid' AND coalesce(o.payment_status,'completed')='completed') OR o.status=$4)
+            AND ($4='all' OR ($4='review' AND o.review_requested_at IS NOT NULL AND o.payment_status <> 'completed') OR ($4='paid' AND coalesce(o.payment_status,'completed')='completed') OR ${effectiveStatus}=$4)
             ORDER BY o.created_at DESC,o.id DESC`;
     } else if (kind === 'users') {
         params.push('%' + (req.query.search || '') + '%');
@@ -62,7 +62,7 @@ router.post('/services/check', async (req, res, next) => {
 router.get('/orders', async (req, res) => {
     try {
         const [orders] = await pool.query(
-            `SELECT o.*, u.name as user_name, u.email as user_email
+            `SELECT o.*, ${effectiveStatus} AS status, u.name as user_name, u.email as user_email
        FROM orders o
        LEFT JOIN users u ON u.id = o.user_id
        ORDER BY o.created_at DESC`
@@ -74,8 +74,8 @@ router.get('/orders', async (req, res) => {
             const [rows] = await pool.query(
                 `SELECT oi.*, b.title, b.author FROM order_items oi
          LEFT JOIN books b ON b.id = oi.book_id
-         WHERE oi.order_id IN (${orderIds.map(() => '?').join(',')})`,
-                orderIds
+         WHERE oi.order_id = ANY(?)`,
+                [orderIds]
             );
             items = rows;
         }
@@ -146,7 +146,7 @@ router.get('/users', async (req, res) => {
 router.post('/books', async (req, res) => {
     try {
         // generate an id if client didn't provide one
-        const id = req.body.id || ('b' + uuidv4());
+        const id = req.body.id || ('b' + randomUUID());
         const { title, author, price = 0, stock = 0, description = null, image_url = null, cover = null } = req.body;
 
         const sql = `INSERT INTO books (id, title, author, price, stock, description, image_url, cover, created_at)
@@ -257,8 +257,8 @@ router.get('/stats', async (req, res) => {
                 pool.query('SELECT id,title,author,stock FROM books WHERE stock<=5 ORDER BY stock LIMIT 10'),
                 pool.query(`SELECT id,name,email,created_at FROM users WHERE created_at>=now()-interval '7 days'
                     ORDER BY created_at DESC`),
-                pool.query(`SELECT status,count(*)::int AS count,coalesce(sum(total) FILTER
-                    (WHERE payment_status='completed' AND NOT starts_with(coalesce(razorpay_payment_id,''),'pay_DEMO_')),0) AS total FROM orders GROUP BY status`),
+                pool.query(`SELECT ${effectiveStatus} AS status,count(*)::int AS count,coalesce(sum(total) FILTER
+                    (WHERE payment_status='completed' AND NOT starts_with(coalesce(razorpay_payment_id,''),'pay_DEMO_')),0) AS total FROM orders o GROUP BY 1`),
                 pool.query(`SELECT count(*)::int AS books,count(*) FILTER (WHERE stock<=5)::int AS low,
                     (SELECT count(*)::int FROM users) AS users FROM books`)
             ]);

@@ -1,6 +1,8 @@
-import React, { useState, useEffect, useRef } from 'react';
+import BookCover from './BookCover';
+import { useState, useEffect, useRef } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { ShoppingCart, Bell, User, BookOpen, Search, ChevronDown, LogOut, Settings, Package } from 'lucide-react';
+import { ShoppingCart, Bell, Camera, ChevronDown, LogOut, Settings, Package } from 'lucide-react';
+import Brand from './Brand';
 import toast from 'react-hot-toast';
 import useStore from '../store/useStore';
 import { getMyGifts, claimSpecificGift, markAllGiftsRead } from '../lib/api';
@@ -11,13 +13,13 @@ export default function Navbar() {
     const user = useStore(s => s.user);
     const token = useStore(s => s.token);
     const cart = useStore(s => s.cart);
-    const cartOpen = useStore(s => s.cartOpen);
     const toggleCart = useStore(s => s.toggleCart);
     const logout = useStore(s => s.logout);
-    const giftCount = useStore(s => s.giftCount);
-    const setGiftCount = useStore(s => s.setGiftCount);
-    const [menuOpen, setMenuOpen] = useState(false);
-    const [giftOpen, setGiftOpen] = useState(false);
+    const panel = useStore(s => s.panel);
+    const toggle = useStore(s => s.togglePanel);
+    const close = useStore(s => s.closePanel);
+    const menuOpen = panel === 'account';
+    const giftOpen = panel === 'gifts';
     const [gifts, setGifts] = useState([]);
     const [claimingId, setClaimingId] = useState(null);
     const menuRef = useRef(null);
@@ -26,27 +28,23 @@ export default function Navbar() {
     const cartQty = cart.reduce((s, c) => s + c.qty, 0);
     const isActive = path => location.pathname === path;
 
-    // Load gift count
+    const giftCount = gifts.filter(gift => !gift.read_at).length;
     useEffect(() => {
         if (!token) return;
-        getMyGifts(token)
-            .then(list => {
-                setGiftCount(list.filter(g => !g.read_at).length);
-                setGifts(list);
-            })
-            .catch(() => { });
+        let active = true;
+        getMyGifts(token).then(list => { if (active) setGifts(list); }).catch(() => {});
+        return () => { active = false; };
     }, [token]);
 
     // When dropdown opens, mark all as read → badge goes to 0
     useEffect(() => {
-        if (!giftOpen || !token) return;
+        if (!giftOpen || !token || !giftCount) return;
         markAllGiftsRead(token)
             .then(() => {
-                setGiftCount(0);
                 setGifts(prev => prev.map(g => ({ ...g, read_at: g.read_at || new Date().toISOString() })));
             })
             .catch(() => { });
-    }, [giftOpen]);
+    }, [giftOpen, token, giftCount]);
 
     async function handleClaimGift(giftId) {
         setClaimingId(giftId);
@@ -55,7 +53,6 @@ export default function Navbar() {
             // Re-fetch to get accurate count from server
             const updatedList = await getMyGifts(token);
             setGifts(updatedList);
-            setGiftCount(updatedList.filter(g => !g.read_at).length);
             if (!updatedList.some(g => g.id === giftId && g.recipient_user_id)) throw new Error('Gift could not be claimed');
             window.dispatchEvent(new Event('library-updated'));
             toast.success('Book added to your library!');
@@ -68,13 +65,18 @@ export default function Navbar() {
 
     // Close dropdowns on outside click
     useEffect(() => {
+        if (!menuOpen && !giftOpen) return;
+        const ref = menuOpen ? menuRef : giftRef;
         function handle(e) {
-            if (menuRef.current && !menuRef.current.contains(e.target)) setMenuOpen(false);
-            if (giftRef.current && !giftRef.current.contains(e.target)) setGiftOpen(false);
+            if (!ref.current?.contains(e.target)) close(panel);
         }
-        document.addEventListener('mousedown', handle);
-        return () => document.removeEventListener('mousedown', handle);
-    }, []);
+        document.addEventListener('pointerdown', handle);
+        document.addEventListener('focusin', handle);
+        return () => {
+            document.removeEventListener('pointerdown', handle);
+            document.removeEventListener('focusin', handle);
+        };
+    }, [menuOpen, giftOpen, close, panel]);
 
     function handleLogout() {
         logout();
@@ -90,50 +92,34 @@ export default function Navbar() {
     ];
 
     return (
-        <nav className="fixed top-0 left-0 right-0 z-50 bg-white/90 backdrop-blur-md border-b border-black/[0.07] h-16" style={{ boxShadow: '0 1px 12px rgba(120,90,50,0.08)' }}>
-            <div className="max-w-7xl mx-auto px-4 h-full flex items-center gap-4">
-                {/* Logo */}
-                <Link to="/home" className="flex items-center gap-2 mr-4 shrink-0">
-                    <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-brand-gold to-brand-crimson flex items-center justify-center">
-                        <BookOpen className="w-4 h-4 text-white" />
-                    </div>
-                    <span className="font-display text-lg font-bold text-brand-gold hidden sm:block">BookNook</span>
-                </Link>
-
-                {/* Nav links */}
-                <div className="hidden md:flex items-center gap-1 flex-1">
-                    {navLinks.map(({ path, label }) => (
-                        <Link
-                            key={path}
-                            to={path}
-                            className={`px-3 py-1.5 rounded-lg text-sm font-medium transition ${isActive(path) ? 'bg-brand-gold/15 text-brand-gold' : 'text-[#5c4a30] hover:text-[#1a1208] hover:bg-[rgba(160,120,48,0.10)]'}`}
-                        >
+        <nav aria-label="Main navigation" className="fixed inset-x-0 top-0 z-30 bg-white border-b border-line">
+            <div className="max-w-7xl mx-auto px-2 min-[375px]:px-3 sm:px-7 flex flex-wrap items-center lg:gap-8">
+                <Link to="/home" className="flex h-16 items-center shrink-0"><Brand /></Link>
+                <div className="order-last lg:order-none w-full lg:w-auto flex justify-between lg:gap-1">
+                    {[...navLinks, ...(user?.is_admin ? [{ path: '/admin', label: 'Admin' }] : [])].map(({ path, label }) => (
+                        <Link key={path} to={path} aria-current={isActive(path) ? 'page' : undefined}
+                            className={`px-1 sm:px-4 h-11 lg:h-16 inline-flex items-center border-b-2 text-xs min-[350px]:text-[13px] sm:text-sm font-medium transition-colors ${isActive(path) ? 'border-brand-rust text-brand-rust' : 'border-transparent text-muted hover:text-ink'}`}>
                             {label}
                         </Link>
                     ))}
-                    {user?.is_admin && (
-                        <Link to="/admin" className={`px-3 py-1.5 rounded-lg text-sm font-medium transition ${isActive('/admin') ? 'bg-brand-gold/15 text-brand-gold' : 'text-brand-crimson/80 hover:text-brand-crimson hover:bg-brand-crimson/10'}`}>
-                            Admin
-                        </Link>
-                    )}
                 </div>
-
-                <div className="flex items-center gap-2 ml-auto">
-                    {/* Gift bell */}
+                <div className="flex items-center sm:gap-1 ml-auto max-[359px]:[&_.icon-btn]:w-9">
+                    <button className="icon-btn" title="Visual book search" aria-label="Visual book search"
+                        data-widget-trigger aria-expanded={panel === 'camera'} onClick={() => toggle('camera')}>
+                        <Camera />
+                    </button>
                     <div className="relative" ref={giftRef}>
-                        <button
-                            onClick={() => setGiftOpen(v => !v)}
-                            className="relative p-2 rounded-lg text-[#5c4a30] hover:text-[#1a1208] hover:bg-[rgba(160,120,48,0.10)] transition"
-                        >
-                            <Bell className="w-5 h-5" />
+                        <button className="icon-btn" title="Gifts" aria-label="Gifts"
+                            aria-expanded={giftOpen} onClick={() => toggle('gifts')}>
+                            <Bell />
                             {giftCount > 0 && (
-                                <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] bg-brand-crimson text-white text-[10px] font-bold rounded-full flex items-center justify-center px-1">
+                                <span className="badge-count">
                                     {giftCount > 9 ? '9+' : giftCount}
                                 </span>
                             )}
                         </button>
                         {giftOpen && (
-                            <div className="absolute right-0 top-full mt-2 w-72 bg-brand-panel border border-black/[0.08] rounded-xl shadow-xl overflow-hidden z-50" style={{ boxShadow: '0 8px 32px rgba(100,80,50,0.15)' }}>
+                            <div className="fixed right-3 top-[6.75rem] sm:absolute sm:right-0 sm:top-full sm:mt-3 w-[min(20rem,calc(100vw-1.5rem))] panel shadow-xl overflow-auto max-h-[70dvh] z-50">
                                 <div className="px-4 py-3 border-b border-black/[0.08]">
                                     <p className="text-sm font-semibold">Gifts</p>
                                 </div>
@@ -141,28 +127,26 @@ export default function Navbar() {
                                     {gifts.length === 0 ? (
                                         <p className="text-center text-muted text-sm py-6">No gifts yet</p>
                                     ) : gifts.map(g => (
-                                        <div key={g.id} className={`px-3 py-3 transition border-b border-black/[0.05] last:border-0 ${!g.read_at ? 'bg-brand-gold/5' : 'hover:bg-black/[0.04]'}`}>
+                                        <div key={g.id} className={`px-3 py-3 transition border-b border-black/[0.05] last:border-0 ${!g.read_at ? 'bg-brand-rust/5' : 'hover:bg-black/[0.04]'}`}>
                                             <div className="flex gap-3">
                                                 {/* Book cover */}
-                                                {g.image_url ? (
-                                                    <img loading="lazy" decoding="async" src={g.image_url} alt={g.title} className="w-10 h-14 object-cover rounded shrink-0 ring-1 ring-white/10" />
-                                                ) : (
-                                                    <div className="w-10 h-14 bg-black/[0.06] rounded shrink-0 flex items-center justify-center"><BookOpen className="w-4 h-4 text-brand-gold/50" /></div>
-                                                )}
+                                                <div className="w-10 h-14 rounded overflow-hidden shrink-0">
+                                                    <BookCover book={g} compact />
+                                                </div>
                                                 <div className="flex-1 min-w-0">
-                                                    <p className="text-sm text-white font-medium truncate">{g.title || g.book_title || 'Gift Book'}</p>
+                                                    <p className="text-sm text-ink font-medium truncate">{g.title || g.book_title || 'Gift Book'}</p>
                                                     {g.author && <p className="text-xs text-muted truncate">{g.author}</p>}
-                                                    <p className="text-xs text-brand-gold/70 mt-0.5">From {g.sender_name || 'Someone'}</p>
+                                                    <p className="text-xs text-brand-rust mt-0.5">From {g.sender_name || 'Someone'}</p>
                                                     {!g.recipient_user_id && (
                                                         <button
                                                             onClick={() => handleClaimGift(g.id)}
                                                             disabled={claimingId === g.id}
-                                                            className="mt-1.5 text-xs px-2.5 py-1 bg-brand-gold/20 hover:bg-brand-gold/30 text-brand-gold rounded-lg transition disabled:opacity-50"
+                                                            className="mt-1.5 text-xs px-2.5 py-1 bg-brand-rust/20 hover:bg-brand-rust/30 text-brand-rust rounded-lg transition disabled:opacity-50"
                                                         >
                                                             {claimingId === g.id ? 'Adding…' : '+ Add to Library'}
                                                         </button>
                                                     )}
-                                                    {g.recipient_user_id && <p className="mt-1 text-xs text-green-400">In your library ✓</p>}
+                                                    {g.recipient_user_id && <p className="mt-1 text-xs text-emerald-800">In your library ✓</p>}
                                                 </div>
                                             </div>
                                         </div>
@@ -173,13 +157,10 @@ export default function Navbar() {
                     </div>
 
                     {/* Cart */}
-                    <button
-                        onClick={toggleCart}
-                        className="relative p-2 rounded-lg text-[#5c4a30] hover:text-[#1a1208] hover:bg-[rgba(160,120,48,0.10)] transition"
-                    >
-                        <ShoppingCart className="w-5 h-5" />
+                    <button onClick={toggleCart} className="icon-btn" aria-label="Open cart" title="Cart">
+                        <ShoppingCart />
                         {cartQty > 0 && (
-                            <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] bg-brand-gold text-brand-dark text-[10px] font-bold rounded-full flex items-center justify-center px-1">
+                            <span className="badge-count">
                                 {cartQty}
                             </span>
                         )}
@@ -187,30 +168,28 @@ export default function Navbar() {
 
                     {/* User menu */}
                     <div className="relative" ref={menuRef}>
-                        <button
-                            onClick={() => setMenuOpen(v => !v)}
-                            className="flex items-center gap-2 pl-2 pr-1 py-1 rounded-lg hover:bg-[rgba(160,120,48,0.08)] transition"
-                        >
+                        <button aria-label="Account menu" aria-expanded={menuOpen} onClick={() => toggle('account')}
+                            className="flex items-center gap-2 p-1.5 rounded-full sm:rounded-lg hover:bg-brand-soft">
                             {user?.profile_pic ? (
-                                <img loading="lazy" decoding="async" src={user.profile_pic} alt="" className="w-7 h-7 rounded-full object-cover ring-1 ring-brand-gold/30" />
+                                <img loading="lazy" decoding="async" src={user.profile_pic} alt="" className="w-8 h-8 rounded-full object-cover ring-1 ring-brand-rust/30" />
                             ) : (
-                                <div className="w-7 h-7 rounded-full bg-brand-gold/20 flex items-center justify-center">
-                                    <User className="w-4 h-4 text-brand-gold" />
-                                </div>
+                                <span className="w-8 h-8 rounded-full bg-pine text-white grid place-items-center text-sm font-semibold">
+                                    {(user?.name || 'U')[0].toUpperCase()}
+                                </span>
                             )}
-                            <span className="hidden sm:block text-sm text-[#5c4a30] max-w-[100px] truncate">{user?.name || 'Account'}</span>
-                            <ChevronDown className="w-3.5 h-3.5 text-[#8a7560]" />
+                            <span className="hidden sm:block text-sm text-muted max-w-[100px] truncate">{user?.name || 'Account'}</span>
+                            <ChevronDown className="hidden sm:block w-4 h-4 text-muted" />
                         </button>
                         {menuOpen && (
-                            <div className="absolute right-0 top-full mt-2 w-48 bg-brand-panel border border-black/[0.08] rounded-xl shadow-xl overflow-hidden z-50" style={{ boxShadow: '0 8px 32px rgba(100,80,50,0.15)' }}>
-                                <Link to="/profile" onClick={() => setMenuOpen(false)} className="flex items-center gap-2.5 px-4 py-3 text-sm hover:bg-black/[0.04] transition" style={{ color: 'rgba(42,31,20,0.80)' }}>
+                            <div className="absolute right-0 top-full mt-2.5 w-52 panel shadow-xl overflow-auto max-h-[70dvh] z-50">
+                                <Link to="/profile" className="flex items-center gap-2.5 px-4 py-3 text-sm hover:bg-brand-soft">
                                     <Settings className="w-4 h-4" /> Profile
                                 </Link>
-                                <Link to="/orders" onClick={() => setMenuOpen(false)} className="flex items-center gap-2.5 px-4 py-3 text-sm hover:bg-black/[0.04] transition" style={{ color: 'rgba(42,31,20,0.80)' }}>
+                                <Link to="/orders" className="flex items-center gap-2.5 px-4 py-3 text-sm hover:bg-brand-soft">
                                     <Package className="w-4 h-4" /> Orders
                                 </Link>
                                 <div className="h-px bg-black/[0.08] mx-3" />
-                                <button onClick={handleLogout} className="w-full text-left flex items-center gap-2.5 px-4 py-3 text-sm text-red-400 hover:bg-white/5 transition">
+                                <button onClick={handleLogout} className="w-full text-left flex items-center gap-2.5 px-4 py-3 text-sm text-red-700 hover:bg-brand-soft transition">
                                     <LogOut className="w-4 h-4" /> Sign Out
                                 </button>
                             </div>

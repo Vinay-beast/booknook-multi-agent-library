@@ -15,7 +15,6 @@ pool.on('error', err => console.error('Idle PostgreSQL connection closed', err.c
 // Helper function to convert MySQL '?' to Postgres '$1, $2...'
 const convertQuery = (text) => {
     let index = 1;
-    // Only array parameters need ANY. A list with a single scalar still uses IN.
     let pgQuery = text.replace(/\?/g, () => '$' + index++);
 
     // Automatically append 'RETURNING id' to INSERT statements if not present
@@ -32,38 +31,22 @@ const handleResult = result => {
     // For INSERT, UPDATE, DELETE, mysql2 returns an object
     const mysqlResult = {
         rows: result.rows,
-        insertId: (result.rows && result.rows.length > 0 && result.rows[0].id !== undefined) ? result.rows[0].id : null,
-        affectedRows: result.rowCount,
-        changedRows: result.rowCount
+        insertId: result.rows[0]?.id ?? null,
+        affectedRows: result.rowCount
     };
     return [mysqlResult, result.fields];
 };
 
-const dbWrapper = {
+const queryWith = client => async (text, params) =>
+    handleResult(await client.query(convertQuery(text), params));
+
+module.exports = {
     end: () => pool.end(),
-    query: async (text, params) => {
-        const pgQuery = convertQuery(text);
-        const result = await pool.query(pgQuery, params);
-        return handleResult(result);
-    },
-    execute: async (text, params) => {
-        const pgQuery = convertQuery(text);
-        const result = await pool.query(pgQuery, params);
-        return handleResult(result);
-    },
-    getConnection: async () => {
+    query: queryWith(pool),
+    async getConnection() {
         const client = await pool.connect();
         return {
-            query: async (text, params) => {
-                const pgQuery = convertQuery(text);
-                const result = await client.query(pgQuery, params);
-                return handleResult(result);
-            },
-            execute: async (text, params) => {
-                const pgQuery = convertQuery(text);
-                const result = await client.query(pgQuery, params);
-                return handleResult(result);
-            },
+            query: queryWith(client),
             beginTransaction: () => client.query('BEGIN'),
             commit: () => client.query('COMMIT'),
             rollback: () => client.query('ROLLBACK'),
@@ -71,5 +54,3 @@ const dbWrapper = {
         };
     }
 };
-
-module.exports = dbWrapper;

@@ -2,7 +2,6 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS checkout_key uuid,
     ADD COLUMN IF NOT EXISTS reconcile_after timestamptz,
     ADD COLUMN IF NOT EXISTS review_requested_at timestamptz,
     ADD COLUMN IF NOT EXISTS notify_at timestamptz,
-    ADD COLUMN IF NOT EXISTS review_requested_at timestamptz,
     ADD COLUMN IF NOT EXISTS notify_attempts integer NOT NULL DEFAULT 0;
 ALTER TABLE books ADD COLUMN IF NOT EXISTS index_status text,
     ADD COLUMN IF NOT EXISTS index_attempts integer NOT NULL DEFAULT 0,

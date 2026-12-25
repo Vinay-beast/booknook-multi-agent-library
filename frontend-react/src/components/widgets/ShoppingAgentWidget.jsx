@@ -1,17 +1,17 @@
-import { loadPayments, openPayment } from '../../lib/sdk';
+import { submitOrder } from '../../lib/checkout';
 import React, { useState } from 'react';
 import { ShoppingBag, X, Send, Bot, CheckCircle } from 'lucide-react';
 import toast from 'react-hot-toast';
 import useStore from '../../store/useStore';
 import { Link } from 'react-router-dom';
-import { listAddresses, processShoppingQuery, placeOrder, createRazorpayOrder, verifyPayment } from '../../lib/api';
+import { listAddresses, processShoppingQuery } from '../../lib/api';
 import { money } from '../../lib/utils';
 
 export default function ShoppingAgentWidget() {
-    const token = useStore(s => s.token);
-    const user = useStore(s => s.user);
-    const open = useStore(s => s.shoppingAgentOpen);
-    const toggleShoppingAgent = useStore(s => s.toggleShoppingAgent);
+    const token = useStore((s) => s.token);
+    const user = useStore((s) => s.user);
+    const open = useStore((s) => s.panel === 'shopping');
+    const toggleShoppingAgent = useStore((s) => s.toggleShoppingAgent);
     const [query, setQuery] = useState('');
     const [result, setResult] = useState(null);
     const [loading, setLoading] = useState(false);
@@ -24,12 +24,18 @@ export default function ShoppingAgentWidget() {
     React.useEffect(() => {
         if (!open || !needsAddress || !token) return;
         let active = true;
-        listAddresses(token).then(list => {
-            if (!active) return;
-            setAddresses(list);
-            setAddressId(id => list.some(a => a.id === id) ? id : list[0]?.id ?? null);
-        }).catch(() => { if (active) toast.error('Could not load delivery addresses'); });
-        return () => { active = false; };
+        listAddresses(token)
+            .then((list) => {
+                if (!active) return;
+                setAddresses(list);
+                setAddressId((id) => (list.some((a) => a.id === id) ? id : (list[0]?.id ?? null)));
+            })
+            .catch(() => {
+                if (active) toast.error('Could not load delivery addresses');
+            });
+        return () => {
+            active = false;
+        };
     }, [open, needsAddress, token]);
 
     if (!token) return null;
@@ -45,7 +51,6 @@ export default function ShoppingAgentWidget() {
             const res = await processShoppingQuery(token, query.trim());
             if (res.orderData) res.orderData.checkout_key = crypto.randomUUID();
             setResult(res);
-            setQuery('');
         } catch (e) {
             toast.error(e.message || 'Shopping agent error');
         } finally {
@@ -54,46 +59,19 @@ export default function ShoppingAgentWidget() {
     }
 
     async function handlePlaceOrder() {
-        if (!result?.orderData) { toast.error('No order data available'); return; }
+        if (!result?.orderData) {
+            toast.error('No order data available');
+            return;
+        }
         if (needsAddress && !addressId) return toast.error('Select a delivery address');
         const payload = { ...result.orderData, expected_total: result.pricing.total };
         if (needsAddress) payload.shipping_address_id = addressId;
         setOrdering(true);
         try {
-            if (result.paymentMethod === 'cod') {
-                await placeOrder(token, payload);
-                setOrdered(true);
-                toast.success('Order placed! 🎉');
-            } else {
-                // Razorpay flow
-                await loadPayments();
-                if (!window.Razorpay) { toast.error('Razorpay not loaded'); setOrdering(false); return; }
-                const res = await placeOrder(token, payload);
-                const oid = res?.order?.id || res?.order_id || res?.id;
-                if (!oid) { toast.error('Failed to create order'); setOrdering(false); return; }
-                if (res.order.payment_status === 'completed') { setOrdered(true); return; }
-                const paymentOrder = await createRazorpayOrder(token, res.order.total, oid);
-                if (!paymentOrder?.orderId) { toast.error('Payment order creation failed'); setOrdering(false); return; }
-
-                const options = {
-                    key: paymentOrder.key || import.meta.env.VITE_RAZORPAY_KEY || '',
-                    amount: paymentOrder.amount,
-                    currency: paymentOrder.currency || 'INR',
-                    name: 'BookNook',
-                    description: 'Book order payment',
-                    order_id: paymentOrder.orderId,
-                    handler: async (response) => {
-                        try {
-                            await verifyPayment(token, response, oid);
-                            setOrdered(true);
-                            toast.success('Payment successful! 🎉');
-                        } catch { toast.error('Payment verification failed'); }
-                    },
-                    prefill: { name: user?.name, email: user?.email },
-                    theme: { color: '#d4af37' },
-                };
-                await openPayment(options);
-            }
+            const order = await submitOrder(token, payload, user);
+            if (!order) return;
+            setOrdered(true);
+            toast.success('Order placed! 🎉');
         } catch (e) {
             toast.error(e.message || 'Order failed');
         } finally {
@@ -111,14 +89,17 @@ export default function ShoppingAgentWidget() {
         <>
             {/* Panel */}
             {open && (
-                <div className="fixed bottom-6 right-6 z-50 w-80 rounded-2xl shadow-2xl flex flex-col overflow-hidden" style={{ background: '#fff', border: '1px solid rgba(0,0,0,0.08)' }}>
+                <div role="dialog" aria-label="Shopping agent" className="assistant-panel">
                     {/* Header */}
-                    <div className="flex items-center justify-between px-4 py-3 border-b border-black/[0.07]" style={{ background: 'rgba(160,120,48,0.08)' }}>
+                    <div
+                        className="flex items-center justify-between px-4 py-3 border-b border-black/[0.07]"
+                        style={{ background: 'rgba(153,62,33,0.08)' }}
+                    >
                         <div className="flex items-center gap-2">
-                            <ShoppingBag className="w-4 h-4 text-brand-gold" />
-                            <span className="text-sm font-semibold text-[#1a1208]">Shopping Agent</span>
+                            <ShoppingBag className="w-4 h-4 text-brand-rust" />
+                            <span className="text-sm font-semibold text-ink">Shopping Agent</span>
                         </div>
-                        <button onClick={toggleShoppingAgent} className="text-[#8a7560] hover:text-[#1a1208] transition">
+                        <button aria-label="Close shopping agent" onClick={toggleShoppingAgent} className="icon-btn">
                             <X className="w-4 h-4" />
                         </button>
                     </div>
@@ -126,86 +107,122 @@ export default function ShoppingAgentWidget() {
                     <div className="flex-1 p-4 overflow-y-auto max-h-96 space-y-3">
                         {!result && !loading && (
                             <div className="text-center py-4">
-                                <Bot className="w-10 h-10 text-[#a07830]/40 mx-auto mb-2" />
+                                <Bot className="w-10 h-10 text-[#993e21]/40 mx-auto mb-2" />
                                 <p className="text-xs text-muted">Describe what you want and I&apos;ll handle the order for you.</p>
-                                <p className="text-xs text-[#8a7560]/60 mt-1">e.g. &quot;buy Harry Potter with COD&quot;</p>
-                                <p className="text-xs text-[#8a7560]/60">e.g. &quot;rent Atomic Habits for 30 days&quot;</p>
+                                <p className="text-xs text-muted mt-1">“Buy Little Women with cash on delivery.”</p>
+                                <p className="text-xs text-muted">“Rent The Secret Garden for 30 days.”</p>
                             </div>
                         )}
 
                         {loading && (
                             <div className="flex items-center justify-center py-8">
-                                <div className="w-6 h-6 border-2 border-brand-gold border-t-transparent rounded-full animate-spin" />
+                                <div className="w-6 h-6 border-2 border-brand-rust border-t-transparent rounded-full animate-spin" />
                             </div>
                         )}
 
                         {result && !ordered && (
                             <div className="space-y-3">
-                                {result.success && result.book ? (
+                                {result.success && result.book && result.orderData ? (
                                     <>
                                         {/* Book card */}
-                                        <div className="flex gap-3 p-3 rounded-xl bg-white/5">
+                                        <div className="flex gap-3 p-3 rounded-xl bg-brand-soft">
                                             {result.book.image_url && (
-                                                <img src={result.book.image_url} alt={result.book.title} className="w-12 h-16 rounded object-cover flex-shrink-0" />
+                                                <img
+                                                    src={result.book.image_url}
+                                                    alt={result.book.title}
+                                                    className="w-12 h-16 rounded object-cover flex-shrink-0"
+                                                />
                                             )}
                                             <div className="flex-1 min-w-0">
-                                                <p className="text-sm font-semibold text-white line-clamp-2">{result.book.title}</p>
+                                                <p className="text-sm font-semibold text-ink line-clamp-2">{result.book.title}</p>
                                                 <p className="text-xs text-muted">{result.book.author}</p>
                                             </div>
                                         </div>
-
+                                        {result.orderData.rental_duration && (
+                                            <p className="text-xs">Rent for {result.orderData.rental_duration} days</p>
+                                        )}
+                                        {result.orderData.gift_email && (
+                                            <p className="text-xs break-all">Gift to {result.orderData.gift_email}</p>
+                                        )}
                                         {/* Pricing */}
                                         <div className="space-y-1 text-xs">
                                             <div className="flex justify-between">
                                                 <span className="text-muted">Book price</span>
-                                                <span className="text-white">{money(result.pricing?.finalPrice ?? result.pricing?.bookPrice ?? 0)}</span>
+                                                <span className="text-ink">
+                                                    {money(result.pricing?.finalPrice ?? result.pricing?.bookPrice ?? 0)}
+                                                </span>
                                             </div>
                                             {result.pricing?.shippingFee > 0 && (
                                                 <div className="flex justify-between">
                                                     <span className="text-muted">Shipping</span>
-                                                    <span className="text-white">+{money(result.pricing.shippingFee)}</span>
+                                                    <span className="text-ink">+{money(result.pricing.shippingFee)}</span>
                                                 </div>
                                             )}
                                             {result.pricing?.codFee > 0 && (
                                                 <div className="flex justify-between">
                                                     <span className="text-muted">COD fee</span>
-                                                    <span className="text-white">+{money(result.pricing.codFee)}</span>
+                                                    <span className="text-ink">+{money(result.pricing.codFee)}</span>
                                                 </div>
                                             )}
-                                            <div className="flex justify-between font-semibold pt-1 border-t border-white/10">
-                                                <span className="text-white">Total</span>
-                                                <span className="text-brand-gold">{money(result.pricing?.total || 0)}</span>
+                                            <div className="flex justify-between font-semibold pt-1 border-t border-line">
+                                                <span className="text-ink">Total</span>
+                                                <span className="text-brand-rust">{money(result.pricing?.total || 0)}</span>
                                             </div>
                                         </div>
 
-                                         {needsAddress && <label className="block text-xs">Delivery address
-                                    <select value={addressId ?? ''} disabled={ordering} onChange={e => {
-                                        setAddressId(Number(e.target.value));
-                                        const key = crypto.randomUUID();
-                                        setResult(r => ({ ...r, orderData: { ...r.orderData, checkout_key: key } }));
-                                    }}>
-                                        {addresses.map(a => <option key={a.id} value={a.id}>{a.recipient}, {a.street}, {a.city} {a.zip}</option>)}
-                                    </select>
-                                    <Link to="/profile" className="underline" onClick={toggleShoppingAgent}>Manage addresses in Profile</Link>
-                                </label>}
-                                {result.deliveryInfo && <p className="text-xs text-muted">{result.deliveryInfo}</p>}
+                                        {needsAddress && (
+                                            <label className="block text-xs">
+                                                Delivery address
+                                                <select
+                                                    className="field my-2"
+                                                    aria-label="Delivery address"
+                                                    value={addressId ?? ''}
+                                                    disabled={ordering}
+                                                    onChange={(e) => {
+                                                        setAddressId(Number(e.target.value));
+                                                        const key = crypto.randomUUID();
+                                                        setResult((r) => ({ ...r, orderData: { ...r.orderData, checkout_key: key } }));
+                                                    }}
+                                                >
+                                                    {addresses.map((a) => (
+                                                        <option key={a.id} value={a.id}>
+                                                            {a.recipient}, {a.street}, {a.city} {a.zip}
+                                                        </option>
+                                                    ))}
+                                                </select>
+                                                <Link to="/profile" className="underline" onClick={toggleShoppingAgent}>
+                                                    Manage addresses in Profile
+                                                </Link>
+                                            </label>
+                                        )}
+                                        {result.deliveryInfo && <p className="text-xs text-muted">{result.deliveryInfo}</p>}
                                         {result.paymentInfo && <p className="text-xs text-muted">{result.paymentInfo}</p>}
 
                                         <button
                                             onClick={handlePlaceOrder}
                                             disabled={ordering || (needsAddress && !addressId)}
-                                            className="w-full py-2 px-4 rounded-lg bg-brand-crimson hover:bg-brand-crimson/90 text-white text-sm font-semibold transition disabled:opacity-50"
+                                            className="w-full py-2 px-4 rounded-lg bg-brand-deep hover:bg-brand-deep/90 text-white text-sm font-semibold transition disabled:opacity-50"
                                         >
                                             {ordering ? 'Placing…' : result.paymentMethod === 'cod' ? 'Place Order (COD)' : 'Proceed to Payment'}
                                         </button>
-                                        <button disabled={ordering} onClick={handleReset} className="w-full text-xs text-muted hover:text-[#1a1208] transition">
+                                        <button
+                                            disabled={ordering}
+                                            onClick={handleReset}
+                                            className="w-full text-xs text-muted hover:text-ink transition"
+                                        >
                                             Try another query
                                         </button>
                                     </>
                                 ) : (
                                     <div className="text-center py-2">
-                                        <p className="text-sm text-white/80">{result.message || 'Could not process request'}</p>
-                                        <button disabled={ordering} onClick={handleReset} className="mt-3 text-xs text-brand-gold hover:underline">Try again</button>
+                                        <p className="text-sm text-muted">{result.message || 'Could not process request'}</p>
+                                        <button
+                                            disabled={ordering}
+                                            onClick={handleReset}
+                                            className="mt-3 text-xs text-brand-rust hover:underline"
+                                        >
+                                            Try again
+                                        </button>
                                     </div>
                                 )}
                             </div>
@@ -213,9 +230,11 @@ export default function ShoppingAgentWidget() {
 
                         {ordered && (
                             <div className="text-center py-4 space-y-2">
-                                <CheckCircle className="w-10 h-10 text-green-400 mx-auto" />
-                                <p className="text-sm font-semibold text-white">Order placed!</p>
-                                <button disabled={ordering} onClick={handleReset} className="text-xs text-brand-gold hover:underline">New order</button>
+                                <CheckCircle className="w-10 h-10 text-emerald-800 mx-auto" />
+                                <p className="text-sm font-semibold text-ink">Order placed!</p>
+                                <button disabled={ordering} onClick={handleReset} className="text-xs text-brand-rust hover:underline">
+                                    New order
+                                </button>
                             </div>
                         )}
                     </div>
@@ -224,16 +243,18 @@ export default function ShoppingAgentWidget() {
                     {!ordered && (
                         <form onSubmit={handleSearch} className="flex gap-2 p-3 border-t border-black/[0.07]">
                             <input
+                                aria-label="Describe your order"
                                 value={query}
-                                onChange={e => setQuery(e.target.value)}
-                                placeholder='e.g. "buy Harry Potter, COD"'
-                                className="flex-1 bg-brand-soft border border-black/[0.08] rounded-lg px-3 py-2 text-xs text-[#1a1208] placeholder-[rgba(92,74,48,0.45)] focus:outline-none focus:border-brand-gold/50"
+                                onChange={(e) => setQuery(e.target.value)}
+                                placeholder="Describe your order"
+                                className="field flex-1 py-2.5"
                                 disabled={loading || ordering}
                             />
                             <button
+                                aria-label="Send order request"
                                 type="submit"
                                 disabled={loading || ordering || !query.trim()}
-                                className="p-2 rounded-lg bg-brand-crimson text-white hover:bg-brand-crimson/90 disabled:opacity-40 transition"
+                                className="btn-primary w-11 px-0"
                             >
                                 <Send className="w-3.5 h-3.5" />
                             </button>

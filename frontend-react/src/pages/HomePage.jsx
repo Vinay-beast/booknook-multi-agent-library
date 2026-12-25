@@ -1,10 +1,11 @@
 import useRatings from '../hooks/useRatings';
-import React, { useState, useEffect, useCallback } from 'react';
-import { BookOpen, Star, Clock, Gift, Heart, RefreshCw } from 'lucide-react';
-import toast from 'react-hot-toast';
+import { useState, useEffect } from 'react';
+import { Link } from 'react-router-dom';
+import { BookOpen, Clock, Heart, ArrowRight } from 'lucide-react';
+import BookCover from '../components/BookCover';
 import useStore from '../store/useStore';
-import { getToken, getLibrary, getWishlist, getReadingProgress, getMyGifts } from '../lib/api';
-import { money, formatDate, addDaysISO } from '../lib/utils';
+import { getLibrary, getWishlist, getReadingProgress, getMyGifts } from '../lib/api';
+import { formatDate } from '../lib/utils';
 import BookCard from '../components/BookCard';
 
 // ---------- Section wrapper ----------
@@ -12,7 +13,7 @@ function Section({ title, icon: Icon, children, empty, emptyMsg = 'Nothing here 
     return (
         <section className="mb-10">
             <div className="flex items-center gap-2 mb-4">
-                {Icon && <Icon className="w-5 h-5 text-brand-gold" />}
+                {Icon && <Icon className="w-5 h-5 text-brand-rust" />}
                 <h2 className="section-title">{title}</h2>
             </div>
             {!children || empty ? (
@@ -24,47 +25,31 @@ function Section({ title, icon: Icon, children, empty, emptyMsg = 'Nothing here 
 
 // ---------- Library Book Card ----------
 function LibraryCard({ item, onOpen }) {
-    // Gifted books nest data under item.book; regular books have it directly
-    const title = item.title || item.book?.title || '';
-    const author = item.author || item.book?.author || '';
-    const imageUrl = item.image_url || item.cover || item.book?.image_url || item.book?.cover || '';
-    const progress = item.progress || null;
-    const pct = progress ? Math.round((progress.current_page / progress.total_pages) * 100) : 0;
-
+    const book = item.book || item;
+    const progress = item.progress;
+    const pct = progress?.total_pages ? Math.min(100, Math.round(progress.current_page / progress.total_pages * 100)) : 0;
     return (
-        <div
-            onClick={() => onOpen?.(item)}
-            className="card group cursor-pointer flex gap-3 p-3 hover:border-brand-gold/30 transition"
-        >
-            <div className="w-14 h-20 rounded bg-brand-soft flex-shrink-0 overflow-hidden">
-                {imageUrl ? (
-                    <img loading="lazy" decoding="async" src={imageUrl} alt={title} className="w-full h-full object-cover" />
-                ) : (
-                    <div className="w-full h-full flex items-center justify-center"><BookOpen className="w-6 h-6 text-brand-gold/30" /></div>
-                )}
-            </div>
-            <div className="flex-1 min-w-0">
-                <p className="text-white text-sm font-semibold leading-snug line-clamp-2">{title}</p>
-                <p className="text-muted text-xs truncate mt-0.5">{author}</p>
-                {item.expires_at && (
-                    <p className="text-xs text-amber-400 mt-1">Rental expires {formatDate(item.expires_at)}</p>
-                )}
-                {item.gifted && (
-                    <p className="text-xs mt-1" style={{ color: '#a07830' }}>🎁 Gifted book</p>
-                )}
+        <button type="button" onClick={() => onOpen(item)}
+            className="card group flex gap-4 p-4 transition hover:border-brand-rust/40 hover:shadow-md text-left">
+            <span className="w-20 h-[120px] shrink-0 overflow-hidden rounded shadow-md">
+                <BookCover book={book} compact />
+            </span>
+            <span className="flex flex-col flex-1 min-w-0">
+                <span className="font-semibold leading-snug line-clamp-2">{book.title}</span>
+                <span className="text-muted text-sm truncate mt-0.5">{book.author}</span>
+                {item.expires_at && <span className="text-xs text-brand-deep mt-1">Due {formatDate(item.expires_at)}</span>}
+                {item.gifted && <span className="text-xs mt-1 text-pine">Gifted book</span>}
                 {progress && (
-                    <div className="mt-2">
-                        <div className="progress-track mt-1">
-                            <div className="progress-fill" style={{ width: `${pct}%` }} />
-                        </div>
-                        <p className="text-xs text-muted mt-0.5">Page {progress.current_page} / {progress.total_pages} ({pct}%)</p>
-                    </div>
+                    <span className="mt-2">
+                        <span className="block progress-track"><span className="block progress-fill" style={{ width: `${pct}%` }} /></span>
+                        <span className="text-xs text-muted">Page {progress.current_page} / {progress.total_pages} ({pct}%)</span>
+                    </span>
                 )}
-                <button className="mt-2 text-xs text-brand-gold hover:underline">
-                    {pct > 0 && pct < 100 ? 'Continue Reading' : 'Read'} →
-                </button>
-            </div>
-        </div>
+                <span className="mt-auto pt-2 text-sm text-brand-rust font-semibold group-hover:underline">
+                    {pct > 0 && pct < 100 ? 'Continue reading' : 'Read'} →
+                </span>
+            </span>
+        </button>
     );
 }
 
@@ -79,45 +64,46 @@ export default function HomePage() {
     const [progress, setProgress] = useState([]);
     const [loading, setLoading] = useState(true);
     const [loadError, setLoadError] = useState(false);
-
-    const loadAll = useCallback(async () => {
-        const t = token || getToken();
-        if (!t) { setLoading(false); return; }
-        setLoading(true);
-        setLoadError(false);
-        try {
-            const [lib, wish, prog, giftRes] = await Promise.allSettled([
-                getLibrary(t),
-                getWishlist(t),
-                getReadingProgress(t),
-                getMyGifts(t),
-            ]);
-            if (lib.status === 'fulfilled') {
-                setLibrary(lib.value || { owned: [], rented: [] });
-            } else {
-                setLoadError(true);
-            }
-            if (giftRes.status === 'fulfilled') {
-                const claimed = (Array.isArray(giftRes.value) ? giftRes.value : []).filter(g => g.recipient_user_id);
-                setGifts(claimed);
-            }
-            if (getToken() === t && wish.status === 'fulfilled') {
-                const wishData = Array.isArray(wish.value) ? wish.value : [];
-                setStoreWishlist(wishData);   // keep Zustand store in sync so BookCard/BookModal show correct heart state
-            }
-            if (prog.status === 'fulfilled') setProgress(Array.isArray(prog.value) ? prog.value : []);
-        } catch { setLoadError(true); }
-        finally { setLoading(false); }
-    }, [token]);
+    const [refresh, setRefresh] = useState(0);
+    const [wishlistLoading, setWishlistLoading] = useState(true);
+    const [unavailable, setUnavailable] = useState([]);
 
     useEffect(() => {
-        loadAll();
-        window.addEventListener('library-updated', loadAll);
-        return () => window.removeEventListener('library-updated', loadAll);
-    }, [loadAll]);
+        let active = true;
+        const reload = () => setRefresh(n => n + 1);
+        const initialIds = useStore.getState().wishlistIds;
+        setLoadError(false);
+        setLoading(true);
+        setUnavailable([]);
+        setWishlistLoading(true);
+        // A slow or unavailable secondary service must never hide readable books.
+        async function load(section, request, apply, finish) {
+            try {
+                const data = await request(token);
+                if (active) apply(data);
+            } catch {
+                if (!active) return;
+                if (section === 'library') setLoadError(true);
+                else setUnavailable(prev => [...prev, section]);
+            } finally {
+                if (active) finish?.(false);
+            }
+        }
+        load('library', getLibrary, setLibrary, setLoading);
+        load('wishlist', getWishlist, books => {
+            if (useStore.getState().wishlistIds === initialIds) setStoreWishlist(books);
+        }, setWishlistLoading);
+        load('reading progress', getReadingProgress, setProgress);
+        load('gifts', getMyGifts, list => setGifts(list.filter(g => g.recipient_user_id)));
+        window.addEventListener('library-updated', reload);
+        return () => {
+            active = false;
+            window.removeEventListener('library-updated', reload);
+        };
+    }, [token, setStoreWishlist, refresh]);
 
     function openLibraryBook(item) {
-        const id = item.book_id || item.id;
+        const id = item.book_id || item.book?.id || item.id;
         openReader(id);
     }
 
@@ -135,22 +121,27 @@ export default function HomePage() {
             return true;
         })
         .map(b => ({ ...b, progress: progressMap[b.book_id || b.book?.id] || null }));
-    const rentedWithProgress = (library.rented || []).map(b => ({ ...b, progress: progressMap[b.book_id || b.id] || null }));
+    const rentedWithProgress = library.rented.filter(b => !seen.has(b.book_id))
+        .map(b => ({ ...b, progress: progressMap[b.book_id] || null }));
 
     return (
-        <div className="max-w-7xl mx-auto px-4 py-8">
-            {/* Greeting */}
-            <div className="mb-8">
-                <h1 className="font-display text-3xl font-bold text-white">
-                    Welcome back, <span className="text-brand-gold">{user?.name?.split(' ')[0] || 'Reader'}</span>
-                </h1>
-                <p className="text-muted mt-1">Here&apos;s your reading library</p>
-            </div>
-
+        <div className="page">
+            <header className="flex flex-wrap gap-4 items-center justify-between mb-8">
+                <div>
+                    <h1 className="text-4xl break-words">Welcome back, <span className="text-brand-rust">{user?.name?.split(' ')[0] || 'Reader'}</span></h1>
+                    <p className="text-muted mt-1.5">Your reading library</p>
+                </div>
+                <Link className="btn-primary" to="/catalog">Browse catalog <ArrowRight size={17} /></Link>
+            </header>
+            {unavailable.length > 0 && (
+                <p className="mb-4 text-sm text-brand-deep" role="alert">
+                    Couldn’t load {unavailable.join(', ')}. <button className="underline" onClick={() => setRefresh(n => n + 1)}>Retry</button>
+                </p>
+            )}
             {loading ? (
                 <div className="space-y-8 pt-2">
                     {/* Book grid skeleton */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                         {Array.from({ length: 8 }).map((_, i) => (
                             <div key={i} className="skeleton" style={{ height: '120px' }} />
                         ))}
@@ -158,15 +149,14 @@ export default function HomePage() {
                 </div>
             ) : loadError ? (
                 <div className="flex flex-col items-center justify-center py-24 text-center">
-                    <p style={{ color: '#2a1f14', fontSize: '1.1rem', marginBottom: '0.5rem', fontWeight: 600 }}>Couldn&apos;t load your library</p>
-                    <p style={{ color: '#7a6550', fontSize: '0.875rem', marginBottom: '1.5rem' }}>The server may be warming up (this can take ~30 s on first load). Please retry.</p>
-                    <button onClick={loadAll} className="btn-primary">Retry</button>
+                    <p className="text-lg mb-3 font-semibold">Couldn’t load your library</p>
+                    <button onClick={() => setRefresh(n => n + 1)} className="btn-primary">Retry</button>
                 </div>
             ) : (
                 <>
                     {/* Owned books */}
-                    <Section title={`My Books (${ownedWithProgress.length})`} icon={BookOpen} empty={ownedWithProgress.length === 0} emptyMsg="No owned books yet. Visit the Catalog to buy your first book!">
-                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
+                    <Section title={`My books (${ownedWithProgress.length})`} icon={BookOpen} empty={ownedWithProgress.length === 0} emptyMsg="Books you buy or receive as gifts will appear here.">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                             {ownedWithProgress.map((b, i) => (
                                 <LibraryCard key={b.book_id || b.id || i} item={b} onOpen={openLibraryBook} />
                             ))}
@@ -175,24 +165,26 @@ export default function HomePage() {
 
                     {/* Rentals */}
                     {rentedWithProgress.length > 0 && (
-                        <Section title={`Active Rentals (${rentedWithProgress.length})`} icon={Clock} empty={false}>
-                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
+                        <Section title={`Active rentals (${rentedWithProgress.length})`} icon={Clock} empty={false}>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                                 {rentedWithProgress.map((b, i) => (
                                     <LibraryCard key={b.book_id || b.id || i} item={b} onOpen={openLibraryBook} />
                                 ))}
                             </div>
                         </Section>
                     )}
-
-                    {/* Wishlist */}
-                    <Section title={`Wishlist (${wishlistBooks.length})`} icon={Heart} empty={wishlistBooks.length === 0} emptyMsg="Your wishlist is empty. Heart books from the catalog!">
-                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
-                            {wishlistBooks.map((b, i) => (
-                                <BookCard rating={ratings[b.book_id ?? b.id]?.avgRating} key={b.id || b.book_id || i} book={{ id: b.book_id || b.id, title: b.title, author: b.author, price: b.price, image_url: b.image_url || b.cover, stock: b.stock ?? 1 }} />
-                            ))}
-                        </div>
-                    </Section>
                 </>
+            )}
+            {wishlistLoading ? (
+                <div className="skeleton h-28" role="status" aria-label="Loading wishlist" />
+            ) : !unavailable.includes('wishlist') && (
+                <Section title={`Wishlist (${wishlistBooks.length})`} icon={Heart} empty={!wishlistBooks.length} emptyMsg="Select the heart on a book to save it here.">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3 sm:gap-5">
+                        {wishlistBooks.map((b, i) => (
+                            <BookCard rating={ratings[b.book_id ?? b.id]?.avgRating} key={b.id || b.book_id || i} book={{ id: b.book_id || b.id, title: b.title, author: b.author, price: b.price, image_url: b.image_url || b.cover, stock: b.stock ?? 1 }} />
+                        ))}
+                    </div>
+                </Section>
             )}
         </div>
     );

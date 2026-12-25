@@ -1,45 +1,36 @@
-// backend/routes/auth.js
 const router = require('express').Router();
-const bcrypt = require('bcryptjs');
+const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
+const auth = require('../middleware/auth');
 const pool = require('../config/database');
 const { getAuth } = require('firebase-admin/auth');
 
-/**
- * Register a new user
- */
+const publicFields = 'id, name, email, is_admin, profile_pic, (password IS NOT NULL)::int AS has_password';
+
+function session(user, message = 'Login successful') {
+    const token = jwt.sign({ userId: user.id, isAdmin: user.is_admin }, process.env.JWT_SECRET, { expiresIn: '7d' });
+    auth.remember(user);
+    return { message, token, user };
+}
 router.post('/register', async (req, res) => {
     try {
         const { name, email, password, phone, bio } = req.body;
 
-        if (!name || !email || !password) {
+        if (typeof name !== 'string' || !name.trim() || typeof email !== 'string' || !email.trim() || typeof password !== 'string') {
             return res.status(400).json({ message: "Name, email, and password are required" });
         }
         if (password.length < 6) {
             return res.status(400).json({ message: "Password must be at least 6 characters long" });
         }
 
-        const [existingUsers] = await pool.query('SELECT id FROM users WHERE email = ?', [email]);
-        if (existingUsers.length > 0) {
-            return res.status(400).json({ message: "User already exists with this email" });
-        }
-
-        const salt = await bcrypt.genSalt(10);
-        const hashedPassword = await bcrypt.hash(password, salt);
-
+        const hash = await bcrypt.hash(password, 10);
         const [result] = await pool.query(
-            'INSERT INTO users (name, email, password, phone, bio) VALUES (?, ?, ?, ?, ?)',
-            [name, email, hashedPassword, phone || null, bio || null]
+            `INSERT INTO users (name, email, password, phone, bio) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (email) DO NOTHING RETURNING ${publicFields}`,
+            [name.trim(), email.trim(), hash, phone || null, bio || null]
         );
-
-        const payload = { userId: result.insertId };
-        const token = jwt.sign(payload, process.env.JWT_SECRET, { expiresIn: "7d" });
-
-        return res.status(201).json({
-            message: "User registered successfully",
-            token,
-            user: { id: result.insertId, name, email, is_admin: false }
-        });
+        if (!result.rows.length) return res.status(400).json({ message: 'User already exists with this email' });
+        return res.status(201).json(session(result.rows[0], 'User registered successfully'));
 
     } catch (err) {
         console.error("Error in registration:", err);
@@ -54,29 +45,16 @@ router.post('/login', async (req, res) => {
     try {
         const { email, password } = req.body;
 
-        if (!email || !password) {
+        if (typeof email !== 'string' || !email.trim() || typeof password !== 'string' || !password) {
             return res.status(400).json({ message: "Email and password are required" });
         }
 
-        const [users] = await pool.query('SELECT * FROM users WHERE email = ?', [email]);
-        if (users.length === 0) {
-            return res.status(400).json({ message: "Invalid credentials" });
+        const [[row]] = await pool.query(`SELECT ${publicFields}, password FROM users WHERE email = ?`, [email.trim()]);
+        if (!row?.password || !await bcrypt.compare(password, row.password)) {
+            return res.status(400).json({ message: 'Invalid credentials' });
         }
-
-        const user = users[0];
-        const isMatch = await bcrypt.compare(password, user.password);
-        if (!isMatch) {
-            return res.status(400).json({ message: "Invalid credentials" });
-        }
-
-        const payload = { userId: user.id, isAdmin: !!user.is_admin };
-        const token = jwt.sign(payload, process.env.JWT_SECRET, { expiresIn: "7d" });
-
-        return res.json({
-            message: "Login successful",
-            token,
-            user: { id: user.id, name: user.name, email: user.email, is_admin: !!user.is_admin }
-        });
+        const { id, name, email: userEmail, is_admin, profile_pic, has_password } = row;
+        return res.json(session({ id, name, email: userEmail, is_admin, profile_pic, has_password }));
 
     } catch (err) {
         console.error("Error in login:", err);
@@ -88,36 +66,18 @@ router.post('/google-login', async (req, res) => {
     const { token } = req.body;
 
     try {
-        // 1. Verify the Firebase token
-        const decodedToken = await getAuth().verifyIdToken(token);
-        const { name, email, picture } = decodedToken;
+        const { name, email, picture, email_verified } = await getAuth().verifyIdToken(token);
+        if (!email || !email_verified) return res.status(401).json({ message: 'Verified Google email required' });
+        const [[existing]] = await pool.query(`SELECT ${publicFields} FROM users WHERE email = ?`, [email]);
+        if (existing) return res.json(session(existing));
 
-        // 2. Check if user exists in PostgreSQL
-        const [existingUsers] = await pool.query('SELECT * FROM users WHERE email = ?', [email]);
-
-        let user;
-        if (existingUsers.length > 0) {
-            user = existingUsers[0];
-        } else {
-            // User is new, create them in your database
-            const [result] = await pool.query(
-                'INSERT INTO users (name, email, profile_pic, password) VALUES (?, ?, ?, NULL)',
-                [name, email, picture || null]
-            );
-            const [newUsers] = await pool.query('SELECT * FROM users WHERE id = ?', [result.insertId]);
-            user = newUsers[0];
-        }
-
-        // 3. Create your own app's JWT token
-        const payload = { userId: user.id, isAdmin: !!user.is_admin };
-        const appToken = jwt.sign(payload, process.env.JWT_SECRET, { expiresIn: "7d" });
-
-        // 4. Send the token and user data back to the frontend
-        res.json({
-            message: "Login successful",
-            token: appToken,
-            user: { id: user.id, name: user.name, email: user.email, is_admin: !!user.is_admin }
-        });
+        // Concurrent first sign-ins must resolve to the same account without replacing its profile.
+        const [result] = await pool.query(
+            `INSERT INTO users (name, email, profile_pic) VALUES (?, ?, ?)
+             ON CONFLICT (email) DO UPDATE SET email = excluded.email RETURNING ${publicFields}`,
+            [name || email.split('@')[0], email, picture || null]
+        );
+        return res.json(session(result.rows[0]));
 
     } catch (error) {
         console.error("Error with Google login:", error);

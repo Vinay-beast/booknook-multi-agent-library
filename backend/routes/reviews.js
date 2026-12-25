@@ -1,6 +1,7 @@
 const router = require('express').Router();
 const pool = require('../config/database');
 const auth = require('../middleware/auth');
+const { realOrder } = require('../services/orderSql');
 
 /**
  * Check if user owns the book (bought, rented, or received as gift)
@@ -9,10 +10,10 @@ async function userOwnsBook(userId, bookId) {
     const [rows] = await pool.query(`
         SELECT 1 FROM orders o JOIN order_items oi ON o.id=oi.order_id
         WHERE o.user_id=? AND oi.book_id=? AND o.mode IN ('buy','rent')
-        AND o.payment_status IN ('captured','completed')
+        AND o.payment_status IN ('captured','completed') AND ${realOrder}
         UNION ALL
         SELECT 1 FROM gifts g JOIN orders o ON o.id=g.order_id
-        WHERE g.recipient_user_id=? AND g.book_id=? AND o.payment_status IN ('captured','completed')
+        WHERE g.recipient_user_id=? AND g.book_id=? AND o.payment_status IN ('captured','completed') AND ${realOrder}
         LIMIT 1`, [userId, bookId, userId, bookId]);
     return rows.length > 0;
 }
@@ -48,17 +49,11 @@ router.get('/book/:bookId', async (req, res) => {
             [bookId]
         );
 
-        // Get average rating
-        const [avgResult] = await pool.query(
-            `SELECT AVG(rating) as avg_rating, COUNT(*) as total_reviews
-             FROM reviews WHERE book_id = ?`,
-            [bookId]
-        );
-
+        const sum = reviews.reduce((total, review) => total + review.rating, 0);
         return res.json({
             reviews,
-            avgRating: avgResult[0].avg_rating ? parseFloat(avgResult[0].avg_rating).toFixed(1) : null,
-            totalReviews: avgResult[0].total_reviews || 0
+            avgRating: reviews.length ? (sum / reviews.length).toFixed(1) : null,
+            totalReviews: reviews.length
         });
     } catch (err) {
         console.error("Error fetching reviews:", err);
@@ -77,13 +72,12 @@ router.post('/ratings/bulk', async (req, res) => {
             return res.json({});
         }
 
-        const placeholders = bookIds.map(() => '?').join(',');
         const [results] = await pool.query(
             `SELECT book_id, AVG(rating) as avg_rating, COUNT(*) as total_reviews
-             FROM reviews 
-             WHERE book_id IN (${placeholders})
+             FROM reviews
+             WHERE book_id = ANY(?)
              GROUP BY book_id`,
-            bookIds
+            [bookIds]
         );
 
         const ratings = {};

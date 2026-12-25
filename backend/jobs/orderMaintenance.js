@@ -50,9 +50,11 @@ module.exports = function maintainOrders(req, res, next) {
         nextRun = Date.now() + 60000;
         pending = cleanup()
             .then(() =>
-                pool.query(`UPDATE orders SET status=CASE WHEN mode='rent'
-            THEN 'Completed' ELSE 'Delivered' END WHERE payment_status='completed' AND
-            ((status='Pending' AND delivery_eta<=now()) OR (mode='rent' AND rental_end<=now() AND status!='Completed'))`)
+                pool.query(`UPDATE orders SET status=CASE WHEN mode='rent' THEN 'Completed' ELSE 'Delivered' END
+                    WHERE payment_status='completed' AND (
+                        (mode='buy' AND status='Pending' AND delivery_eta<=now())
+                        OR (mode='rent' AND rental_end<=now() AND status NOT IN ('Completed','Cancelled'))
+                    )`)
             )
             .catch((error) => console.error('Order maintenance failed', error.code))
             .finally(() => {

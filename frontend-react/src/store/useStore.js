@@ -1,6 +1,6 @@
 import { unitPrice } from '../../../backend/pricing.mjs';
 import { create } from 'zustand';
-import { setAuthToken, clearAuthToken } from '../lib/api.js';
+import { getToken, setAuthToken, clearAuthToken } from '../lib/api.js';
 
 function cartState(cart) {
     const paise = cart.reduce((sum, c) =>
@@ -8,33 +8,42 @@ function cartState(cart) {
     return { cart, cartTotal: paise / 100 };
 }
 
+function cacheUser(user) {
+    if (!user) return;
+    const { id, name, email, profile_pic, is_admin, has_password } = user;
+    try {
+        localStorage.setItem('user_cache', JSON.stringify({ id, name, email, profile_pic, is_admin, has_password }));
+    } catch { /* Storage is optional. */ }
+}
+
+function cachedUser() {
+    try { return JSON.parse(localStorage.getItem('user_cache')); } catch { return null; }
+}
+
+const closed = { panel: null, activeBookId: null, readerBookId: null };
 const useStore = create((set, get) => ({
-    // ---------- Auth ----------
     token: null,
     user: null,
-    authLoading: false,
-    authError: null,
 
     setAuth(token, user) {
         setAuthToken(token);
+        cacheUser(user);
         set({ token, user });
     },
-    setUser(user) { set({ user }); },
-    setAuthLoading(v) { set({ authLoading: v }); },
-    setAuthError(msg) { set({ authError: msg }); },
+    setUser(user) {
+        if (get().user && get().user.id !== user.id) return;
+        if (!get().token) return;
+        cacheUser(user);
+        set({ user });
+    },
     logout() {
         clearAuthToken();
         try { localStorage.removeItem('user_cache'); } catch { }
-        set({ ...useStore.getInitialState(), theme: get().theme });
+        set(useStore.getInitialState(), true);
     },
 
     // ---------- Cart ----------
     ...cartState([]),
-    cartOpen: false,
-
-    setCartOpen(v) { set({ cartOpen: v }); },
-    toggleCart() { set(s => ({ cartOpen: !s.cartOpen })); },
-
     addToCart(book, mode = 'buy', { rentDays = 30, giftEmail = '' } = {}) {
         set(s => {
             const existing = s.cart.findIndex(c => c.book.id === book.id && c.mode === mode &&
@@ -84,41 +93,26 @@ const useStore = create((set, get) => ({
         });
     },
 
-    // ---------- Book cache ----------
-    bookCache: {},          // id → book object
-    cacheBook(book) {
-        if (!book?.id) return;
-        set(s => ({ bookCache: { ...s.bookCache, [book.id]: book } }));
-    },
-    getCachedBook(id) { return get().bookCache[id] || null; },
-
-    // ---------- Gift notification ----------
-    giftCount: 0,
-    setGiftCount(n) { set({ giftCount: n }); },
-
-    // ---------- Theme ----------
-    theme: 'dark',
-    setTheme(t) { set({ theme: t }); },
-
     // ---------- Support Page State ----------
     supportTab: 'chat',
     setSupportTab(t) { set({ supportTab: t }); },
     supportMessages: [{ role: 'bot', text: 'Hi! I can help resolve order and payment issues. Describe your problem or use the quick actions below.' }],
     setSupportMessages(fn) { set(s => ({ supportMessages: typeof fn === 'function' ? fn(s.supportMessages) : fn })); },
 
-    // ---------- Global modals / state ----------
-    activeBookId: null,     // open in BookModal
-    readerBookId: null,     // open in ReaderModal
-    setActiveBook(id) { set({ activeBookId: id }); },
-    closeActiveBook() { set({ activeBookId: null }); },
-    openReader(id) { set({ readerBookId: id }); },
-    closeReader() { set({ readerBookId: null }); },
-
-    // ---------- Agent panels ----------
-    shoppingAgentOpen: false,
-    toggleShoppingAgent() { set(s => ({ shoppingAgentOpen: !s.shoppingAgentOpen, aiChatOpen: false })); },
-    aiChatOpen: false,
-    toggleAiChat() { set(s => ({ aiChatOpen: !s.aiChatOpen, shoppingAgentOpen: false })); },
+    // Only one transient surface can own the screen at a time.
+    ...closed,
+    togglePanel(name) { set(s => s.panel === name ? closed : { ...closed, panel: name }); },
+    closePanel(name) { if (!name || get().panel === name) set(closed); },
+    setActiveBook(id) { set({ ...closed, panel: 'book', activeBookId: id }); },
+    closeActiveBook() { get().closePanel('book'); },
+    openReader(id) { set({ ...closed, panel: 'reader', readerBookId: id }); },
+    closeReader() { get().closePanel('reader'); },
+    toggleCart() { get().togglePanel('cart'); },
+    toggleShoppingAgent() { get().togglePanel('shopping'); },
+    toggleAiChat() { get().togglePanel('chat'); },
 }));
+
+// Restore before routing without putting the previous session in the logout snapshot.
+if (getToken()) useStore.setState({ token: getToken(), user: cachedUser() });
 
 export default useStore;

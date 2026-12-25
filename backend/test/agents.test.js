@@ -83,7 +83,6 @@ test('simultaneous rebuilds share one run and failed OCR preserves the index', a
     t.mock.method(console, 'error', () => {});
     const agent = Object.create(Indexer.prototype);
     t.mock.method(pool, 'query', async () => [[{ ...book, content_url: 'fixture' }]]);
-    agent.getBookNameFromFilename = async () => 'Dune';
     agent.extractTextFromPDF = async () => [];
     let resets = 0;
     agent.createSearchIndex = async () => { resets++; };

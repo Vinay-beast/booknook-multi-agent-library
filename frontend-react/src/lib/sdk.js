@@ -24,10 +24,21 @@ export async function loadPayments() {
 // Resolve only after verification or dismissal so the submit button stays locked.
 export function openPayment(options) {
     return new Promise((resolve, reject) => {
+        let settled = false;
         const checkout = new window.Razorpay({
             ...options,
-            handler: response => Promise.resolve(options.handler(response)).then(resolve, reject),
-            modal: { ondismiss: resolve }
+            handler(response) {
+                if (settled) return;
+                settled = true;
+                Promise.resolve().then(() => options.handler(response)).then(resolve, reject);
+            },
+            modal: {
+                ondismiss() {
+                    if (settled) return;
+                    settled = true;
+                    resolve(null);
+                }
+            }
         });
         checkout.open();
     });

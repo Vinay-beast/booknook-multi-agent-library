@@ -1,13 +1,14 @@
+import BookCover from './BookCover';
 import { unitPrice, rentalPercent } from '../../../backend/pricing.mjs';
-import React, { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { X, Star, ShoppingCart, Heart, BookOpen, Send, Trash2, Gift } from 'lucide-react';
 import toast from 'react-hot-toast';
 import useStore from '../store/useStore';
 import {
-    getBookById, getBookReviews, getMyReview, canReviewBook,
+    getBookById, getBookReviews, canReviewBook,
     submitReview, deleteReview, addToWishlist, removeFromWishlist
 } from '../lib/api';
-import { money, formatDate, truncate } from '../lib/utils';
+import { money, formatDate } from '../lib/utils';
 
 function StarInput({ value, onChange }) {
     const [hover, setHover] = useState(0);
@@ -15,14 +16,14 @@ function StarInput({ value, onChange }) {
         <div className="flex gap-1">
             {[1, 2, 3, 4, 5].map(n => (
                 <button
-                    key={n}
+                    key={n} aria-label={`Rate ${n} out of 5`} aria-pressed={value === n}
                     type="button"
                     onMouseEnter={() => setHover(n)}
                     onMouseLeave={() => setHover(0)}
                     onClick={() => onChange(n)}
                     className="text-xl transition"
                 >
-                    <Star className={`w-5 h-5 transition ${(hover || value) >= n ? 'fill-brand-gold text-brand-gold' : 'text-white/20'}`} />
+                    <Star className={`w-5 h-5 transition ${(hover || value) >= n ? 'fill-brand-rust text-brand-rust' : 'text-muted'}`} />
                 </button>
             ))}
         </div>
@@ -34,53 +35,52 @@ export default function BookModal() {
     const closeActiveBook = useStore(s => s.closeActiveBook);
     const token = useStore(s => s.token);
     const user = useStore(s => s.user);
-    const wishlistIds = useStore(s => s.wishlistIds);
+    const isWishlisted = useStore(s => s.wishlistIds.has(String(activeBookId)));
     const addWishlistId = useStore(s => s.addWishlistId);
     const removeWishlistId = useStore(s => s.removeWishlistId);
     const addToCart = useStore(s => s.addToCart);
     const openReader = useStore(s => s.openReader);
     const [book, setBook] = useState(null);
     const [reviews, setReviews] = useState([]);
-    const [myReview, setMyReview] = useState(null);
+    const myReview = user && reviews.some(review => review.user_id === user.id);
+    const [reviewError, setReviewError] = useState(false);
+    const [reviewLoading, setReviewLoading] = useState(true);
+    const [savingReview, setSavingReview] = useState(false);
     const [canReview, setCanReview] = useState(false);
     const [reviewText, setReviewText] = useState('');
     const [reviewRating, setReviewRating] = useState(5);
     const [activeTab, setActiveTab] = useState('details');
-    const [loading, setLoading] = useState(false);
+    const [loading, setLoading] = useState(true);
     const [giftEmail, setGiftEmail] = useState('');
     const [showGift, setShowGift] = useState(false);
     const [rentDays, setRentDays] = useState(30);
 
-    const isWishlisted = wishlistIds.has(String(activeBookId));
-
-    const load = useCallback(async () => {
-        if (!activeBookId) return;
-        setLoading(true);
-        try {
-            const [b, revs, mr, cr] = await Promise.all([
-                getBookById(activeBookId),
-                getBookReviews(activeBookId).catch(() => []),
-                token ? getMyReview(token, activeBookId).catch(() => null) : null,
-                token ? canReviewBook(token, activeBookId).catch(() => false) : false,
-            ]);
-            setBook(b);
-            setReviews(revs || []);
-            if (token) {
-                setMyReview(mr?.review ?? null);
-                setCanReview(cr?.canReview ?? cr?.can_review ?? false);
-            }
-        } catch (e) { toast.error('Failed to load book'); }
-        finally { setLoading(false); }
-    }, [activeBookId, token]);
-
-    useEffect(() => { if (activeBookId) { load(); setActiveTab('details'); setShowGift(false); } }, [activeBookId]);
-
-    // Close on escape
     useEffect(() => {
-        const h = e => { if (e.key === 'Escape') closeActiveBook(); };
-        document.addEventListener('keydown', h);
-        return () => document.removeEventListener('keydown', h);
-    }, []);
+        let active = true;
+        getBookById(activeBookId).then(data => { if (active) setBook(data); })
+            .catch(() => { if (active) toast.error('Failed to load book'); })
+            .finally(() => { if (active) setLoading(false); });
+        return () => { active = false; };
+    }, [activeBookId]);
+
+    const loadReviews = useCallback(async () => {
+        setReviewLoading(true);
+        setReviewError(false);
+        try { setReviews(await getBookReviews(activeBookId)); }
+        catch { setReviewError(true); }
+        finally { setReviewLoading(false); }
+    }, [activeBookId]);
+
+    useEffect(() => { loadReviews(); }, [loadReviews]);
+
+    useEffect(() => {
+        if (activeTab !== 'reviews' || !token || myReview) return;
+        let active = true;
+        canReviewBook(token, activeBookId)
+            .then(result => { if (active) setCanReview(result.canReview); })
+            .catch(() => { if (active) setCanReview(false); });
+        return () => { active = false; };
+    }, [activeTab, token, myReview, activeBookId]);
 
     async function toggleWishlist() {
         if (!token) { toast.error('Sign in first'); return; }
@@ -101,25 +101,29 @@ export default function BookModal() {
         if (!token) { toast.error('Sign in first'); return; }
         // The reader requests access once and displays any denial.
         openReader(activeBookId);
-        closeActiveBook();
     }
 
     async function submitReviewHandler() {
         if (!token) { toast.error('Sign in first'); return; }
         if (!reviewText.trim()) { toast.error('Write a review'); return; }
+        setSavingReview(true);
         try {
             await submitReview(token, activeBookId, reviewRating, reviewText.trim());
             toast.success('Review submitted!');
-            load();
+            setReviewText('');
+            await loadReviews();
         } catch (e) { toast.error(e.message || 'Failed'); }
+        finally { setSavingReview(false); }
     }
 
     async function deleteReviewHandler() {
+        setSavingReview(true);
         try {
             await deleteReview(token, activeBookId);
+            setReviews(prev => prev.filter(review => review.user_id !== user.id));
             toast.success('Review deleted');
-            load();
         } catch (e) { toast.error(e.message || 'Failed'); }
+        finally { setSavingReview(false); }
     }
 
     if (!activeBookId) return null;
@@ -130,40 +134,34 @@ export default function BookModal() {
             <div className="absolute inset-0 bg-black/70 backdrop-blur-sm" onClick={closeActiveBook} />
 
             {/* Modal */}
-            <div className="relative w-full max-w-2xl max-h-[90vh] bg-brand-panel rounded-2xl shadow-2xl overflow-hidden flex flex-col animate-fade-in">
-                {/* Close */}
-                <button onClick={closeActiveBook} className="absolute top-3 right-3 z-10 p-1.5 rounded-lg bg-black/30 hover:bg-black/60 text-white/60 hover:text-white transition">
-                    <X className="w-5 h-5" />
-                </button>
+            <div className="relative w-full max-w-2xl max-h-[92dvh] bg-brand-panel rounded-2xl shadow-2xl overflow-hidden flex flex-col animate-fade-in">
+                <header className="flex items-center justify-between gap-3 py-2 px-4 border-b border-line">
+                    <span className="text-sm font-semibold">Book details</span>
+                    <button aria-label="Close book details" onClick={closeActiveBook} className="icon-btn"><X /></button>
+                </header>
 
                 {loading ? (
                     <div className="flex items-center justify-center h-64">
-                        <div className="w-8 h-8 border-2 border-brand-gold border-t-transparent rounded-full animate-spin" />
+                        <div className="w-8 h-8 border-2 border-brand-rust border-t-transparent rounded-full animate-spin" />
                     </div>
                 ) : book ? (
                     <div className="overflow-y-auto flex-1">
                         {/* Header */}
-                        <div className="flex gap-5 p-6 pb-0">
-                            <div className="w-28 h-40 flex-shrink-0 rounded-xl overflow-hidden bg-brand-soft shadow-lg">
-                                {book.image_url ? (
-                                    <img src={book.image_url} alt={book.title} className="w-full h-full object-cover" />
-                                ) : (
-                                    <div className="w-full h-full flex items-center justify-center">
-                                        <BookOpen className="w-8 h-8 text-brand-gold/40" />
-                                    </div>
-                                )}
+                        <div className="grid grid-cols-[auto_minmax(0,1fr)] gap-4 sm:gap-5 p-4 sm:p-6">
+                            <div className="w-20 sm:w-28 aspect-[2/3] rounded-md overflow-hidden bg-brand-soft shadow-lg">
+                                <BookCover book={book} compact />
                             </div>
-                            <div className="flex-1 pt-1 pr-6">
-                                <h2 className="text-white font-display text-xl font-bold leading-snug">{book.title}</h2>
+                            <div className="min-w-0 break-words">
+                                <h2 className="text-ink font-display text-xl font-bold leading-snug">{book.title}</h2>
                                 <p className="text-muted mt-1">{book.author}</p>
                                 <div className="flex items-center gap-3 mt-3 flex-wrap">
                                     <span className="price-text text-2xl font-bold">{money(book.price)}</span>
-                                    {book.stock > 0 && <span className="tag tag-gold text-xs">In Stock ({book.stock})</span>}
-                                    {book.stock === 0 && <span className="tag text-xs bg-red-900/30 border-red-500/30 text-red-400">Out of Stock</span>}
+                                    {book.stock > 0 && <span className="tag tag-rust text-xs">In Stock ({book.stock})</span>}
+                                    {book.stock === 0 && <span className="tag text-xs bg-red-50 border-red-500/30 text-red-700">Out of Stock</span>}
                                 </div>
-
-                                {/* Action buttons */}
-                                <div className="flex flex-wrap gap-2 mt-4">
+                            </div>
+                            <div className="col-span-2">
+                                <div className="flex flex-wrap gap-2">
                                     <button onClick={() => handleBuy('buy')} disabled={book.stock === 0} className="btn-primary text-sm py-2 px-4">
                                         <ShoppingCart className="w-3.5 h-3.5 mr-1 inline" /> Buy
                                     </button>
@@ -174,12 +172,12 @@ export default function BookModal() {
                                         Read
                                     </button>
                                     <button
-                                        onClick={toggleWishlist}
-                                        className={`p-2 rounded-lg border transition ${isWishlisted ? 'bg-brand-crimson/20 border-brand-crimson/40 text-brand-crimson' : 'border-white/10 text-white/50 hover:text-white hover:border-white/20'}`}
+                                        aria-label="Save to wishlist" aria-pressed={isWishlisted} onClick={toggleWishlist}
+                                        className={`p-2 rounded-lg border transition ${isWishlisted ? 'bg-brand-deep/20 border-brand-deep/40 text-brand-deep' : 'border-line text-muted hover:text-ink hover:border-line'}`}
                                     >
-                                        <Heart className={`w-4 h-4 ${isWishlisted ? 'fill-brand-crimson' : ''}`} />
+                                        <Heart className={`w-4 h-4 ${isWishlisted ? 'fill-brand-deep' : ''}`} />
                                     </button>
-                                    <button onClick={() => setShowGift(v => !v)} className="p-2 rounded-lg border border-white/10 text-white/50 hover:text-brand-gold hover:border-brand-gold/30 transition">
+                                    <button aria-label="Gift this book" aria-expanded={showGift} onClick={() => setShowGift(v => !v)} className="p-2 rounded-lg border border-line text-muted hover:text-brand-rust hover:border-brand-rust/30 transition">
                                         <Gift className="w-4 h-4" />
                                     </button>
                                 </div>
@@ -188,7 +186,7 @@ export default function BookModal() {
                                 <div className="flex items-center gap-2 mt-3">
                                     <span className="text-xs text-muted">Rent duration:</span>
                                     {[30, 60].map(d => (
-                                        <button key={d} onClick={() => setRentDays(d)} className={`text-xs px-2.5 py-1 rounded-full border transition ${rentDays === d ? 'border-brand-gold text-brand-gold bg-brand-gold/10' : 'border-white/10 text-muted hover:border-white/20'}`}>{d}d</button>
+                                        <button key={d} aria-pressed={rentDays === d} onClick={() => setRentDays(d)} className={`text-xs px-2.5 py-1 rounded-full border transition ${rentDays === d ? 'border-brand-rust text-brand-rust bg-brand-rust/10' : 'border-line text-muted hover:border-line'}`}>{d}d</button>
                                     ))}
                                 </div>
 
@@ -196,23 +194,23 @@ export default function BookModal() {
                                 {showGift && (
                                     <div className="mt-3 flex gap-2">
                                         <input
-                                            type="email" value={giftEmail} onChange={e => setGiftEmail(e.target.value)}
-                                            className="flex-1 bg-brand-dark border border-white/10 rounded-lg px-3 py-1.5 text-sm text-white placeholder-white/30 focus:outline-none focus:border-brand-gold/60"
+                                            aria-label="Gift recipient email" type="email" value={giftEmail} onChange={e => setGiftEmail(e.target.value)}
+                                            className="flex-1 bg-brand-paper border border-line rounded-lg px-3 py-1.5 text-sm text-ink placeholder-muted focus:outline-none focus:border-brand-rust/60"
                                             placeholder="Gift to email..."
                                         />
-                                        <button onClick={() => handleBuy('gift')} className="btn-primary text-sm py-1.5 px-3"><Gift className="w-3.5 h-3.5" /></button>
+                                        <button aria-label="Add gift to cart" onClick={() => handleBuy('gift')} className="btn-primary text-sm py-1.5 px-3"><Gift className="w-3.5 h-3.5" /></button>
                                     </div>
                                 )}
                             </div>
                         </div>
 
                         {/* Tabs */}
-                        <div className="flex gap-1 px-6 mt-5 border-b border-white/10">
+                        <div className="flex gap-1 px-6 mt-5 border-b border-line">
                             {['details', 'reviews'].map(tab => (
                                 <button
-                                    key={tab}
+                                    key={tab} aria-pressed={activeTab === tab}
                                     onClick={() => setActiveTab(tab)}
-                                    className={`px-4 py-2.5 text-sm font-medium border-b-2 transition -mb-px ${activeTab === tab ? 'border-brand-gold text-brand-gold' : 'border-transparent text-muted hover:text-white'}`}
+                                    className={`px-4 py-2.5 text-sm font-medium border-b-2 transition -mb-px ${activeTab === tab ? 'border-brand-rust text-brand-rust' : 'border-transparent text-muted hover:text-ink'}`}
                                 >
                                     {tab.charAt(0).toUpperCase() + tab.slice(1)}
                                     {tab === 'reviews' && reviews.length > 0 && <span className="ml-1.5 text-xs text-muted">({reviews.length})</span>}
@@ -223,24 +221,28 @@ export default function BookModal() {
                         <div className="p-6 pt-4">
                             {activeTab === 'details' && (
                                 <div>
-                                    <p className="text-white/80 text-sm leading-relaxed">{book.description || 'No description available.'}</p>
+                                    <p className="text-muted text-sm leading-relaxed">{book.description || 'No description available.'}</p>
                                 </div>
                             )}
 
-                            {activeTab === 'reviews' && (
+                            {activeTab === 'reviews' && (reviewLoading ? (
+                                <p role="status" className="text-muted text-center py-8">Loading reviews…</p>
+                            ) : reviewError ? (
+                                <button onClick={loadReviews} className="btn-secondary">Couldn’t load reviews. Retry</button>
+                            ) : (
                                 <div className="space-y-4">
                                     {/* Submit review */}
                                     {canReview && !myReview && (
                                         <div className="card p-4 space-y-3">
-                                            <p className="text-sm font-medium text-white">Write a Review</p>
+                                            <p className="text-sm font-medium text-ink">Write a Review</p>
                                             <StarInput value={reviewRating} onChange={setReviewRating} />
-                                            <textarea
+                                            <textarea aria-label="Review"
                                                 value={reviewText} onChange={e => setReviewText(e.target.value)}
                                                 rows={3}
-                                                className="w-full bg-brand-dark border border-white/10 rounded-lg px-3 py-2 text-sm text-white placeholder-white/30 focus:outline-none focus:border-brand-gold/60 resize-none"
+                                                className="w-full bg-brand-paper border border-line rounded-lg px-3 py-2 text-sm text-ink placeholder-muted focus:outline-none focus:border-brand-rust/60 resize-none"
                                                 placeholder="Share your thoughts..."
                                             />
-                                            <button onClick={submitReviewHandler} className="btn-primary text-sm py-2 px-4">
+                                            <button disabled={savingReview} onClick={submitReviewHandler} className="btn-primary text-sm py-2 px-4">
                                                 <Send className="w-3.5 h-3.5 mr-1.5 inline" /> Submit
                                             </button>
                                         </div>
@@ -253,27 +255,27 @@ export default function BookModal() {
                                         <div key={i} className="card p-4">
                                             <div className="flex items-start justify-between gap-2">
                                                 <div>
-                                                    <p className="text-sm font-medium text-white">{r.user_name || r.name || 'User'}</p>
+                                                    <p className="text-sm font-medium text-ink">{r.user_name || r.name || 'User'}</p>
                                                     <div className="flex gap-0.5 mt-1">
                                                         {[1, 2, 3, 4, 5].map(n => (
-                                                            <Star key={n} className={`w-3.5 h-3.5 ${n <= r.rating ? 'fill-brand-gold text-brand-gold' : 'text-white/15'}`} />
+                                                            <Star key={n} className={`w-3.5 h-3.5 ${n <= r.rating ? 'fill-brand-rust text-brand-rust' : 'text-muted'}`} />
                                                         ))}
                                                     </div>
                                                 </div>
                                                 <div className="flex items-center gap-2">
                                                     <span className="text-xs text-muted">{formatDate(r.created_at)}</span>
                                                     {(user && r.user_id === user.id) && (
-                                                        <button onClick={deleteReviewHandler} className="p-1 text-red-400/50 hover:text-red-400 transition">
+                                                        <button aria-label="Delete review" disabled={savingReview} onClick={deleteReviewHandler} className="p-1 text-red-700 hover:text-red-700 transition">
                                                             <Trash2 className="w-3.5 h-3.5" />
                                                         </button>
                                                     )}
                                                 </div>
                                             </div>
-                                            {r.review_text && <p className="text-sm text-white/70 mt-2 leading-relaxed">{r.review_text}</p>}
+                                            {r.review_text && <p className="text-sm text-muted mt-2 leading-relaxed">{r.review_text}</p>}
                                         </div>
                                     ))}
                                 </div>
-                            )}
+                            ))}
                         </div>
                     </div>
                 ) : !loading && <p className="text-center text-muted py-16">Book not found</p>}

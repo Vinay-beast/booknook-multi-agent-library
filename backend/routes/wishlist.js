@@ -31,27 +31,17 @@ router.post('/:bookId', auth, async (req, res) => {
     try {
         const bookId = req.params.bookId;
 
-        // Check if book exists
-        const [books] = await pool.query('SELECT id FROM books WHERE id = ?', [bookId]);
-        if (books.length === 0) {
-            return res.status(404).json({ message: "Book not found" });
-        }
-
-        // Check if already in wishlist
-        const [existing] = await pool.query(
-            'SELECT id FROM wishlist WHERE user_id = ? AND book_id = ?',
-            [req.user.id, bookId]
-        );
-
-        if (existing.length > 0) {
-            return res.status(400).json({ message: "Book already in wishlist" });
-        }
-
-        // Add to wishlist
         const [result] = await pool.query(
-            'INSERT INTO wishlist (user_id, book_id) VALUES (?, ?)',
+            `INSERT INTO wishlist (user_id, book_id)
+             SELECT ?, id FROM books WHERE id = ?
+             ON CONFLICT (user_id, book_id) DO NOTHING RETURNING id`,
             [req.user.id, bookId]
         );
+        if (!result.affectedRows) {
+            const [books] = await pool.query('SELECT id FROM books WHERE id = ?', [bookId]);
+            if (!books.length) return res.status(404).json({ message: 'Book not found' });
+            return res.status(400).json({ message: 'Book already in wishlist' });
+        }
 
         return res.status(201).json({
             message: "Book added to wishlist",

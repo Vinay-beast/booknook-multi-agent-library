@@ -1,4 +1,4 @@
-// backend/routes/googleBooks.js
+const { randomUUID } = require('node:crypto');
 const router = require('express').Router();
 const pool = require('../config/database');
 const auth = require('../middleware/auth');
@@ -17,6 +17,11 @@ async function fetchGoogleBooks(query, maxResults = 20) {
 async function requestBooks(url) {
     if (process.env.GOOGLE_BOOKS_API_KEY) url.searchParams.set('key', process.env.GOOGLE_BOOKS_API_KEY);
     const response = await fetch(url, { signal: AbortSignal.timeout(12000) });
+    if (!response.ok) {
+        const error = new Error('Google Books returned HTTP ' + response.status);
+        error.status = response.status;
+        throw error;
+    }
     return response.json();
 }
 
@@ -82,11 +87,11 @@ router.get('/search', auth, adminOnly, async (req, res) => {
     try {
         const { q, maxResults = 20 } = req.query;
 
-        if (!q || q.trim().length < 2) {
+        if (typeof q !== 'string' || q.trim().length < 2) {
             return res.status(400).json({ message: 'Search query must be at least 2 characters' });
         }
 
-        const result = await fetchGoogleBooks(q, Math.min(40, Number(maxResults) || 20));
+        const result = await fetchGoogleBooks(q.trim(), Math.max(1, Math.min(40, parseInt(maxResults, 10) || 20)));
 
         if (!result.items || !result.items.length) {
             return res.json({ books: [], totalItems: 0 });
@@ -99,8 +104,8 @@ router.get('/search', auth, adminOnly, async (req, res) => {
             totalItems: result.totalItems || books.length
         });
     } catch (err) {
-        console.error('Google Books search failed:', err);
-        res.status(500).json({ message: 'Failed to search Google Books' });
+        console.error('Google Books search failed', err.status || err.name);
+        res.status(502).json({ message: 'Google Books search is temporarily unavailable' });
     }
 });
 
@@ -114,87 +119,52 @@ router.get('/details/:googleBooksId', auth, adminOnly, async (req, res) => {
 
         const result = await requestBooks(new URL(GOOGLE_BOOKS_API + '/' + encodeURIComponent(googleBooksId)));
 
-        if (result.error) {
-            return res.status(404).json({ message: 'Book not found on Google Books' });
-        }
-
         const book = transformGoogleBook(result);
         res.json(book);
     } catch (err) {
-        console.error('Google Books details failed:', err);
-        res.status(500).json({ message: 'Failed to fetch book details' });
+        if (err.status === 404) return res.status(404).json({ message: 'Book not found on Google Books' });
+        res.status(502).json({ message: 'Failed to fetch book details' });
     }
 });
 
-/**
- * POST /api/google-books/import
- * Import a book from Google Books into our database
- */
+function importRecord(input) {
+    const book = input || {};
+    return {
+        id: 'gb' + randomUUID(),
+        title: typeof book.title === 'string' && book.title.trim() || null,
+        author: typeof book.author === 'string' && book.author.trim() || null,
+        description: book.description || null, image_url: book.image_url || null,
+        price: book.price ?? book.suggested_price ?? 199, stock: book.stock ?? 10,
+        page_count: book.page_count || null, category: book.category || book.categories?.[0] || null,
+        google_books_id: book.googleBooksId || null
+    };
+}
+
+async function insertBooks(records, includeDetails = false) {
+    const [saved] = await pool.query(`INSERT INTO books
+        (id,title,author,description,image_url,price,stock,page_count,category,google_books_id)
+        SELECT * FROM jsonb_to_recordset(?::jsonb) AS b(id text,title text,author text,description text,
+            image_url text,price numeric,stock int,page_count int,category text,google_books_id text)
+        ON CONFLICT (google_books_id) DO NOTHING RETURNING ${includeDetails ? '*' : 'id,title'}`,
+        [JSON.stringify(records)]);
+    return saved.rows;
+}
+
 router.post('/import', auth, adminOnly, async (req, res) => {
     try {
-        const {
-            googleBooksId,
-            title,
-            author,
-            description,
-            image_url,
-            page_count,
-            price,
-            stock = 10,
-            category
-        } = req.body;
-
-        if (!title || !author) {
+        const record = importRecord(req.body);
+        if (!record.title || !record.author) {
             return res.status(400).json({ message: 'Title and author are required' });
         }
-
-        // Check if book with same Google Books ID already exists
-        if (googleBooksId) {
-            const [existing] = await pool.query(
-                'SELECT id FROM books WHERE google_books_id = ?',
-                [googleBooksId]
-            );
-            if (existing.length > 0) {
-                return res.status(409).json({
-                    message: 'This book has already been imported',
-                    existingBookId: existing[0].id
-                });
-            }
+        const [book] = await insertBooks([record], true);
+        if (!book) {
+            const [[existing]] = await pool.query('SELECT id FROM books WHERE google_books_id = ?', [record.google_books_id]);
+            return res.status(409).json({ message: 'This book has already been imported', existingBookId: existing?.id });
         }
-
-        // Generate unique book ID
-        const bookId = 'gb' + Date.now().toString().slice(-8);
-
-        // Insert into database
-        const sql = `
-            INSERT INTO books (id, title, author, description, image_url, price, stock, page_count, category, google_books_id, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
-        `;
-
-        await pool.query(sql, [
-            bookId,
-            title,
-            author,
-            description || null,
-            image_url || null,
-            price || 199,
-            stock,
-            page_count || null,
-            category || null,
-            googleBooksId || null
-        ]);
-
-        // Fetch the newly created book
-        const [rows] = await pool.query('SELECT * FROM books WHERE id = ?', [bookId]);
-
-        res.json({
-            success: true,
-            message: 'Book imported successfully',
-            book: rows[0]
-        });
+        res.json({ success: true, message: 'Book imported successfully', book });
     } catch (err) {
         console.error('Google Books import failed:', err);
-        res.status(500).json({ message: err.message || 'Failed to import book' });
+        res.status(500).json({ message: 'Failed to import book' });
     }
 });
 
@@ -216,22 +186,12 @@ router.post('/bulk-import', auth, adminOnly, async (req, res) => {
             skipped: []
         };
 
-        const records = books.map(book => ({
-            id: 'gb' + require('node:crypto').randomUUID(),
-            title: book.title, author: book.author, description: book.description || null,
-            image_url: book.image_url || null, price: book.price ?? book.suggested_price ?? 199,
-            stock: book.stock ?? 10, page_count: book.page_count || null,
-            category: book.category || book.categories?.[0] || null, google_books_id: book.googleBooksId || null
-        }));
+        const records = books.map(importRecord);
         async function insertBatch(batch) {
             try {
-                const [saved] = await pool.query(`INSERT INTO books
-                    (id,title,author,description,image_url,price,stock,page_count,category,google_books_id)
-                    SELECT * FROM jsonb_to_recordset(?::jsonb) AS b(id text,title text,author text,description text,
-                        image_url text,price numeric,stock int,page_count int,category text,google_books_id text)
-                    ON CONFLICT (google_books_id) DO NOTHING RETURNING id,title`, [JSON.stringify(batch)]);
-                const ids = new Set(saved.rows.map(b => b.id));
-                results.success.push(...saved.rows);
+                const saved = await insertBooks(batch);
+                const ids = new Set(saved.map(b => b.id));
+                results.success.push(...saved);
                 for (const book of batch) {
                     if (!ids.has(book.id)) results.skipped.push({ title: book.title, reason: 'Already imported' });
                 }

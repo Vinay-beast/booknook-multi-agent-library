@@ -3,6 +3,7 @@ const router = require('express').Router();
 const pool = require('../config/database');
 const auth = require('../middleware/auth');
 const { unitPrice, fees } = require('../pricing.mjs');
+const { effectiveStatus } = require('../services/orderSql');
 
 /* ---------------------------- helpers ---------------------------- */
 function setNoCache(res) {
@@ -12,33 +13,6 @@ function setNoCache(res) {
         'Expires': '0',
         'Surrogate-Control': 'no-store'
     });
-}
-
-function softStatusPatch(order) {
-    const now = new Date();
-
-    // Rent: due passed -> Completed
-    if (order.mode === 'rent' && order.rental_end) {
-        if (new Date(order.rental_end) <= now && order.status !== 'Completed') {
-            order.status = 'Completed';
-        } else if (new Date(order.rental_end) > now && !['Active', 'Completed'].includes(order.status)) {
-            order.status = 'Active';
-        }
-    }
-
-    // Buy: ETA passed -> Delivered
-    if (order.mode === 'buy' && order.delivery_eta) {
-        if (order.status === 'Pending' && new Date(order.delivery_eta) <= now) {
-            order.status = 'Delivered';
-        }
-    }
-
-    // Gift: always Delivered (digital)
-    if (order.mode === 'gift' && order.status !== 'Delivered') {
-        order.status = 'Delivered';
-    }
-
-    return order;
 }
 
 /* ------------------------- create new order ------------------------- */
@@ -66,8 +40,8 @@ router.post('/', auth, async (req, res) => {
         if (!mode || !['buy', 'rent', 'gift'].includes(mode)) {
             return res.status(400).json({ message: 'Invalid order mode' });
         }
-        if (mode === 'gift' && (typeof gift_email !== 'string' || !gift_email.trim())) {
-            return res.status(400).json({ message: 'gift_email is required for gifts' });
+        if (mode === 'gift' && (typeof gift_email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(gift_email.trim()))) {
+            return res.status(400).json({ message: 'A valid recipient email is required for gifts' });
         }
 
         if (payment_method === 'cod' && mode !== 'buy') {
@@ -78,7 +52,8 @@ router.post('/', auth, async (req, res) => {
             return res.status(400).json({ message: 'Select a 30 or 60 day rental' });
         }
         const quantities = new Map();
-        for (const { book_id, quantity } of items) {
+        for (const item of items) {
+            const { book_id, quantity } = item || {};
             const qty = Number(quantity);
             if (!book_id || !Number.isSafeInteger(qty) || qty <= 0) {
                 return res.status(400).json({ message: 'Invalid order item' });
@@ -96,7 +71,7 @@ router.post('/', auth, async (req, res) => {
                 const [[previous]] = await conn.query(
                     'SELECT * FROM orders WHERE user_id=? AND checkout_key=? FOR UPDATE', [req.user.id, attempt]);
                 if (previous) {
-                    if (['expired', 'review'].includes(previous.payment_status)) {
+                    if (previous.status === 'Cancelled' || ['expired', 'review'].includes(previous.payment_status)) {
                         throw new Error('This checkout expired or needs payment review. Check your orders before retrying.');
                     }
                     const [items] = await conn.query('SELECT * FROM order_items WHERE order_id=?', [previous.id]);
@@ -204,10 +179,10 @@ router.get('/', auth, async (req, res) => {
         const params = [req.user.id, filter];
         if (paged) params.push((page - 1) * 20);
         const [orders] = await pool.query(`WITH history AS (
-            SELECT *, row_number() OVER (ORDER BY created_at,id)::int AS display_number
-            FROM orders WHERE user_id=$1 AND (payment_status='completed' OR payment_status IS NULL)
+            SELECT o.*, ${effectiveStatus} AS current_status, row_number() OVER (ORDER BY created_at,id)::int AS display_number
+            FROM orders o WHERE user_id=$1 AND (payment_status='completed' OR payment_status IS NULL)
         ) SELECT *, count(*) OVER()::int AS matches FROM history
-            WHERE $2='all' OR lower(status)=$2 ORDER BY created_at DESC,id DESC
+            WHERE $2='all' OR lower(current_status)=$2 ORDER BY created_at DESC,id DESC
             ${paged ? 'LIMIT 20 OFFSET $3' : ''}`, params);
         if (!orders.length) return res.json(paged ? { orders: [], total: 0 } : []);
         const orderIds = orders.map(o => o.id);
@@ -223,7 +198,8 @@ router.get('/', auth, async (req, res) => {
         }
         for (const order of orders) {
             order.items = byOrder.get(order.id) || [];
-            softStatusPatch(order);
+            order.status = order.current_status;
+            delete order.current_status;
         }
         setNoCache(res);
         res.json(paged ? { orders, total: orders[0].matches } : orders);
@@ -237,7 +213,7 @@ router.get('/', auth, async (req, res) => {
 router.get('/:id', auth, async (req, res) => {
     try {
         const [orders] = await pool.query(
-            'SELECT * FROM orders WHERE id = ? AND user_id = ?',
+            `SELECT o.*, ${effectiveStatus} AS status FROM orders o WHERE id = ? AND user_id = ?`,
             [req.params.id, req.user.id]
         );
         if (orders.length === 0) {
@@ -249,7 +225,6 @@ router.get('/:id', auth, async (req, res) => {
             [req.params.id]
         );
         order.items = items;
-        softStatusPatch(order);
         setNoCache(res);
         return res.json(order);
     } catch (err) {

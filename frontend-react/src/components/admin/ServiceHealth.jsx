@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { checkServices } from '../../lib/api';
 
 export default function ServiceHealth({ token }) {

@@ -1,11 +1,4 @@
 const trace = require('./log');
-// ============================================
-// BOOK INDEXING AGENT
-// Background service to index PDF books
-// Uses: Azure Blob Storage + Azure Document Intelligence + Azure Cognitive Search
-// ============================================
-
-const { BlobServiceClient, generateBlobSASQueryParameters, BlobSASPermissions, StorageSharedKeyCredential } = require('@azure/storage-blob');
 const { SearchClient, SearchIndexClient, AzureKeyCredential } = require('@azure/search-documents');
 const { DocumentAnalysisClient } = require('@azure/ai-form-recognizer');
 const pool = require('../config/database');
@@ -14,23 +7,10 @@ class BookIndexingAgent {
     static configured() {
         const env = process.env;
         return Boolean(env.AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT && env.AZURE_DOCUMENT_INTELLIGENCE_KEY &&
-            env.AZURE_SEARCH_ENDPOINT && env.AZURE_SEARCH_KEY && env.AZURE_STORAGE_CONNECTION_STRING);
+            env.AZURE_SEARCH_ENDPOINT && env.AZURE_SEARCH_KEY);
     }
 
     constructor() {
-        // Azure Blob Storage
-        this.blobServiceClient = BlobServiceClient.fromConnectionString(
-            process.env.AZURE_STORAGE_CONNECTION_STRING
-        );
-        this.bookContainer = 'book-content';
-
-        // Parse storage account credentials for SAS token generation
-        const connStr = process.env.AZURE_STORAGE_CONNECTION_STRING || '';
-        const accountNameMatch = connStr.match(/AccountName=([^;]+)/);
-        const accountKeyMatch = connStr.match(/AccountKey=([^;]+)/);
-        this.storageAccountName = accountNameMatch ? accountNameMatch[1] : '';
-        this.storageAccountKey = accountKeyMatch ? accountKeyMatch[1] : '';
-
         // Azure Document Intelligence (OCR)
         this.documentClient = new DocumentAnalysisClient(
             process.env.AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT,
@@ -38,99 +18,15 @@ class BookIndexingAgent {
         );
 
         // Azure Cognitive Search
-        this.searchEndpoint = process.env.AZURE_SEARCH_ENDPOINT;
-        this.searchKey = process.env.AZURE_SEARCH_KEY;
+        const endpoint = process.env.AZURE_SEARCH_ENDPOINT;
+        const credential = new AzureKeyCredential(process.env.AZURE_SEARCH_KEY);
         this.indexName = 'book-pages-index';
-
-        this.searchIndexClient = new SearchIndexClient(
-            this.searchEndpoint,
-            new AzureKeyCredential(this.searchKey)
-        );
-
-        this.searchClient = new SearchClient(
-            this.searchEndpoint,
-            this.indexName,
-            new AzureKeyCredential(this.searchKey)
-        );
+        this.searchIndexClient = new SearchIndexClient(endpoint, credential);
+        this.searchClient = new SearchClient(endpoint, this.indexName, credential);
 
         trace('📚 Book Indexing Agent initialized');
     }
 
-    // ========================================
-    // AGENT 1: LIST AGENT - Lists all PDFs/Book files
-    // ========================================
-    async listPDFsFromBlob() {
-        trace('\n🔍 LIST AGENT: Scanning Azure Blob Storage for book files...');
-
-        const containerClient = this.blobServiceClient.getContainerClient(this.bookContainer);
-        const pdfs = [];
-
-        try {
-            for await (const blob of containerClient.listBlobsFlat()) {
-                // Check if it's a PDF by extension OR content type
-                const isPdf = blob.name.toLowerCase().endsWith('.pdf') ||
-                    blob.properties.contentType === 'application/pdf';
-
-                // Also include files without extension (likely book uploads)
-                const hasNoExtension = !blob.name.includes('.') || blob.name.split('.').pop().length > 5;
-
-                if (isPdf || hasNoExtension) {
-                    // Generate SAS token for this blob (valid for 1 hour)
-                    const sasUrl = await this.generateBlobSasUrl(blob.name);
-
-                    pdfs.push({
-                        name: blob.name,
-                        url: sasUrl, // Use SAS URL instead of plain URL
-                        size: blob.properties.contentLength,
-                        lastModified: blob.properties.lastModified,
-                        contentType: blob.properties.contentType
-                    });
-                    trace(`   📄 Found: ${blob.name} (${blob.properties.contentType || 'unknown type'})`);
-                }
-            }
-        } catch (error) {
-            console.error('   ❌ Error listing PDFs:', error.message);
-        }
-
-        trace(`   ✅ Found ${pdfs.length} book files`);
-        return pdfs;
-    }
-
-    // Generate SAS URL for a blob (allows Document Intelligence to access private blobs)
-    async generateBlobSasUrl(blobName) {
-        try {
-            const containerClient = this.blobServiceClient.getContainerClient(this.bookContainer);
-            const blobClient = containerClient.getBlobClient(blobName);
-
-            // Create shared key credential
-            const sharedKeyCredential = new StorageSharedKeyCredential(
-                this.storageAccountName,
-                this.storageAccountKey
-            );
-
-            // Generate SAS token valid for 1 hour
-            const expiresOn = new Date();
-            expiresOn.setHours(expiresOn.getHours() + 1);
-
-            const sasToken = generateBlobSASQueryParameters({
-                containerName: this.bookContainer,
-                blobName: blobName,
-                permissions: BlobSASPermissions.parse('r'), // Read only
-                expiresOn: expiresOn
-            }, sharedKeyCredential).toString();
-
-            return `${blobClient.url}?${sasToken}`;
-        } catch (error) {
-            console.error(`   ⚠️ Could not generate SAS for ${blobName}:`, error.message);
-            // Fallback to plain URL
-            const containerClient = this.blobServiceClient.getContainerClient(this.bookContainer);
-            return `${containerClient.url}/${blobName}`;
-        }
-    }
-
-    // ========================================
-    // AGENT 2: OCR AGENT - Extracts text from PDF
-    // ========================================
     async extractTextFromPDF(pdfUrl, bookName, cloudOnly = false) {
         trace(`\n🖼️ OCR AGENT: Extracting text from "${bookName}"...`);
 
@@ -243,42 +139,6 @@ class BookIndexingAgent {
             .substring(0, 50);
     }
 
-    // Get book name from database using filename pattern
-    async getBookNameFromFilename(filename) {
-        try {
-            // Pattern: book_123_content.pdf -> extract bookId = 123
-            const match = filename.match(/book[_-]?(\d+)[_-]?content/i);
-            if (match) {
-                const bookId = match[1];
-                const [rows] = await pool.query('SELECT title, author FROM books WHERE id = ?', [bookId]);
-                if (rows.length > 0) {
-                    const book = rows[0];
-                    trace(`   📚 Found in DB: "${book.title}" by ${book.author}`);
-                    return `${book.title} by ${book.author}`;
-                }
-            }
-
-            // Try to find by content_url containing the filename
-            const [urlRows] = await pool.query(
-                'SELECT title, author FROM books WHERE content_url LIKE ?',
-                [`%${filename}%`]
-            );
-            if (urlRows.length > 0) {
-                const book = urlRows[0];
-                trace(`   📚 Found by URL: "${book.title}" by ${book.author}`);
-                return `${book.title} by ${book.author}`;
-            }
-
-            return null;
-        } catch (error) {
-            console.error('   ⚠️ Database lookup failed:', error.message);
-            return null;
-        }
-    }
-
-    // ========================================
-    // AGENT 4: INDEX AGENT - Creates/updates search index
-    // ========================================
     async createSearchIndex(replace = true) {
         trace('\n🗂️ INDEX AGENT: Creating Azure Cognitive Search index...');
 
@@ -369,13 +229,12 @@ class BookIndexingAgent {
             const [catalog] = await pool.query("SELECT title, author, content_url FROM books WHERE content_type='pdf' AND content_url IS NOT NULL");
             const pdfs = catalog.map(book => ({ name: book.title + ' by ' + book.author, url: book.content_url }));
             if (pdfs.length === 0) {
-                trace('   ⚠️ No PDFs found in blob storage');
+                trace('No PDFs found in the catalog');
                 results.success = true;
                 results.message = 'No PDFs found to index';
                 return results;
             }
 
-            // Step 3: Process each PDF
             const allChunks = [];
 
             for (const pdf of pdfs) {
@@ -463,12 +322,7 @@ class BookIndexingAgent {
     // ========================================
     async getIndexStats() {
         try {
-            const indexClient = new SearchIndexClient(
-                this.searchEndpoint,
-                new AzureKeyCredential(this.searchKey)
-            );
-
-            const index = await indexClient.getIndex(this.indexName);
+            const index = await this.searchIndexClient.getIndex(this.indexName);
 
             // Get document count
             const countResult = await this.searchClient.search('*', {

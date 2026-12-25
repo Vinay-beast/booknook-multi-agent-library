@@ -182,34 +182,15 @@ router.get('/:bookId/read', auth, async (req, res) => {
             return res.status(404).json({ message: 'Book content not available. Content has not been uploaded yet.' });
         }
 
-        // Check if it's a rental and if it's still valid
-        if (access.mode === 'rent') {
-            const now = new Date();
-            const expiryDate = new Date(access.rental_end);
-
-            if (now > expiryDate) {
-                return res.status(403).json({ message: 'Your rental period has expired' });
-            }
-
-            // For rentals, provide direct Azure URL (simple and works reliably)
-            return res.json({
-                readingUrl: access.content_url,
-                contentType: access.content_type,
-                title: access.title,
-                pageCount: access.page_count,
-                accessType: 'rental',
-                expiresAt: access.rental_end
-            });
-        } else {
-            // For purchased books or gifts, provide direct Azure URL (simple and works reliably)
-            return res.json({
-                readingUrl: access.content_url,
-                contentType: access.content_type,
-                title: access.title,
-                pageCount: access.page_count,
-                accessType: 'purchase'
-            });
-        }
+        const rental = access.mode === 'rent';
+        return res.json({
+            readingUrl: access.content_url,
+            contentType: access.content_type,
+            title: access.title,
+            pageCount: access.page_count,
+            accessType: rental ? 'rental' : 'purchase',
+            ...(rental && { expiresAt: access.rental_end })
+        });
     } catch (error) {
         console.error('Error getting book reading access:', error);
         res.status(500).json({ message: 'Failed to get book access' });

@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
-import { Heart, ShoppingCart, BookOpen, Star, Zap, Clock, Gift } from 'lucide-react';
+import { Heart, ShoppingCart, Star, Zap, Clock, Gift } from 'lucide-react';
+import BookCover from './BookCover';
 import useStore from '../store/useStore';
 import { addToWishlist, removeFromWishlist } from '../lib/api';
-import { money, truncate } from '../lib/utils';
+import { money } from '../lib/utils';
 import toast from 'react-hot-toast';
 
 function BookCard({ book, onOpenModal, catalogMode = false, rating = null }) {
@@ -58,105 +59,48 @@ function BookCard({ book, onOpenModal, catalogMode = false, rating = null }) {
     if (!book) return null;
 
     return (
-        <div
-            onClick={open}
-            className="card group cursor-pointer flex flex-col overflow-hidden transition-all duration-200 hover:-translate-y-1 hover:shadow-xl hover:shadow-black/40 hover:border-brand-gold/30"
-        >
-            {/* Cover image */}
-            <div className="relative aspect-[2/3] bg-brand-soft overflow-hidden flex-shrink-0">
-                {book.image_url ? (
-                    <img
-                        src={book.image_url}
-                        alt={book.title}
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                        loading="lazy" decoding="async"
-                    />
-                ) : (
-                    <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-brand-soft to-brand-dark">
-                        <BookOpen className="w-10 h-10 text-brand-gold/40 mb-2" />
-                        <p className="text-xs text-muted text-center px-3 leading-snug">{truncate(book.title, 40)}</p>
-                    </div>
-                )}
-
-                {/* Wishlist button */}
-                <button
-                    onClick={toggleWishlist}
-                    disabled={wishLoading}
-                    className={`absolute top-2 right-2 p-1.5 rounded-full backdrop-blur-sm transition ${isWishlisted ? 'bg-brand-crimson/80 text-white' : 'bg-black/40 text-white/60 hover:text-white hover:bg-black/60'}`}
-                >
-                    <Heart className={`w-3.5 h-3.5 ${isWishlisted ? 'fill-white' : ''}`} />
-                </button>
-
-                {/* Stock badge */}
-                {book.stock === 0 && (
-                    <div className="absolute bottom-0 inset-x-0 bg-black/70 text-xs text-center py-1 text-white/60">Out of stock</div>
-                )}
-            </div>
-
-            {/* Info */}
-            <div className="p-3 flex flex-col gap-1.5 flex-1">
-                <h3 className="text-white text-sm font-semibold leading-snug line-clamp-2">{book.title}</h3>
-                <p className="text-muted text-xs truncate">{book.author}</p>
-
-                {rating !== null && (
-                    <div className="flex items-center gap-1">
-                        <Star className="w-3 h-3 fill-brand-gold text-brand-gold" />
-                        <span className="text-xs text-brand-gold font-medium">{Number(rating).toFixed(1)}</span>
-                    </div>
-                )}
-
-                <div className="mt-auto pt-2">
-                    {catalogMode ? (
-                        <>
-                            <span className="price-text font-bold text-base block mb-2">{money(book.price)}</span>
-                            <div className="grid grid-cols-2 gap-1">
-                                <button
-                                    onClick={handleBuy}
-                                    disabled={book.stock === 0}
-                                    className="flex items-center justify-center gap-1 py-1.5 rounded-lg text-xs font-medium transition disabled:opacity-40 disabled:cursor-not-allowed"
-                                    style={{ background: 'rgba(0,0,0,0.06)', color: '#5c4a30' }}
-                                >
-                                    <ShoppingCart className="w-3 h-3" /> Cart
-                                </button>
-                                <button
-                                    onClick={handleBuyNow}
-                                    disabled={book.stock === 0}
-                                    className="flex items-center justify-center gap-1 py-1.5 rounded-lg text-xs font-medium transition disabled:opacity-40 disabled:cursor-not-allowed"
-                                    style={{ background: 'rgba(160,120,48,0.16)', color: '#a07830' }}
-                                >
-                                    <Zap className="w-3 h-3" /> Buy
-                                </button>
-                                <button
-                                    onClick={handleRent}
-                                    className="flex items-center justify-center gap-1 py-1.5 rounded-lg text-xs font-medium transition"
-                                    style={{ background: 'rgba(74,120,160,0.12)', color: '#3a78a0' }}
-                                >
-                                    <Clock className="w-3 h-3" /> Rent
-                                </button>
-                                <button
-                                    onClick={handleGift}
-                                    className="flex items-center justify-center gap-1 py-1.5 rounded-lg text-xs font-medium transition"
-                                    style={{ background: 'rgba(184,92,74,0.12)', color: '#b85c4a' }}
-                                >
-                                    <Gift className="w-3 h-3" /> Gift
-                                </button>
-                            </div>
-                        </>
-                    ) : (
-                        <div className="flex items-center justify-between gap-2">
-                            <span className="price-text font-bold">{money(book.price)}</span>
-                            <button
-                                onClick={handleBuy}
-                                disabled={book.stock === 0}
-                                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-brand-gold/15 hover:bg-brand-gold/25 text-brand-gold text-xs font-medium transition disabled:opacity-40 disabled:cursor-not-allowed"
-                            >
-                                <ShoppingCart className="w-3 h-3" /> Buy
-                            </button>
-                        </div>
-                    )}
+        <article className="card group relative flex flex-col min-w-0 overflow-hidden transition-shadow hover:shadow-md">
+            <div className="bg-brand-soft px-[18%] py-[9%]">
+                <div className="aspect-[2/3] overflow-hidden rounded-sm shadow-[2px_4px_9px_#30231735] motion-safe:transition-transform group-hover:-translate-y-0.5">
+                    <BookCover book={book} />
                 </div>
             </div>
-        </div>
+            <button onClick={toggleWishlist} disabled={wishLoading} aria-pressed={isWishlisted}
+                aria-label={`${isWishlisted ? 'Remove from' : 'Add to'} wishlist — ${book.title}`}
+                className="icon-btn absolute right-1.5 top-1.5 z-10 rounded-full bg-white shadow-sm hover:text-brand-rust w-9 h-9">
+                <Heart className={isWishlisted ? 'fill-brand-rust text-brand-rust' : ''} />
+            </button>
+            <div className="flex flex-1 flex-col p-2.5 sm:p-4">
+                <h3 className="text-sm sm:text-base font-semibold leading-snug">
+                    <button className="text-left line-clamp-2 after:absolute after:inset-0 hover:text-brand-rust" onClick={open}>{book.title}</button>
+                </h3>
+                <p className="text-muted text-xs sm:text-sm truncate mt-1">{book.author}</p>
+                <div className="mt-auto flex items-center gap-1.5 pt-3 flex-wrap">
+                    <span className="price-text mr-auto">{money(book.price)}</span>
+                    {rating != null && <span className="inline-flex items-center gap-1 text-xs font-medium">
+                        <Star size={14} className="fill-amber-500 text-amber-700" />{Number(rating).toFixed(1)}
+                    </span>}
+                    {book.stock === 0 && <span className="text-xs text-red-700">Out of stock</span>}
+                </div>
+                {catalogMode ? (
+                    <div className="relative grid grid-cols-2 gap-1.5 mt-3">
+                        {[
+                            ['Cart', ShoppingCart, handleBuy], ['Buy', Zap, handleBuyNow],
+                            ['Rent', Clock, handleRent], ['Gift', Gift, handleGift],
+                        ].map(([label, Icon, action]) => (
+                            <button key={label} onClick={action} disabled={book.stock === 0 && (label === 'Cart' || label === 'Buy')}
+                                className={`inline-flex gap-1 items-center justify-center min-h-9 rounded-lg text-xs font-semibold transition-colors ${label === 'Buy' ? 'bg-brand-rust text-white hover:bg-brand-deep' : 'bg-brand-paper border border-line hover:bg-brand-soft'}`}>
+                                <Icon size={14} className="hidden min-[360px]:block" />{label}
+                            </button>
+                        ))}
+                    </div>
+                ) : (
+                    <button onClick={handleBuy} disabled={book.stock === 0} className="relative btn-secondary mt-3 px-1 text-xs sm:text-sm min-h-10">
+                        <ShoppingCart size={15} /> Buy
+                    </button>
+                )}
+            </div>
+        </article>
     );
 }
 

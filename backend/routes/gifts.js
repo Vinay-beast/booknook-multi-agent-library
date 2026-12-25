@@ -2,7 +2,7 @@ const router = require('express').Router();
 const pool = require('../config/database');
 const auth = require('../middleware/auth');
 
-// Claim all unclaimed gifts sent to my email (now just marks as read)
+const { realOrder } = require('../services/orderSql');
 router.post('/claim', auth, async (req, res) => {
     try {
         const [r] = await pool.query(
@@ -18,7 +18,7 @@ router.post('/claim', auth, async (req, res) => {
     }
 });
 
-// Claim a specific gift (now just marks as read)
+// Claim a specific gift and mark it read.
 router.post('/claim/:giftId', auth, async (req, res) => {
     try {
         const giftId = req.params.giftId;
@@ -87,7 +87,7 @@ router.get('/mine', auth, async (req, res) => {
          JOIN orders o ON o.id = g.order_id
          JOIN users u ON u.id = o.user_id
         WHERE (g.recipient_user_id = ? OR g.recipient_email = ?)
-          AND o.payment_status='completed'
+          AND o.payment_status='completed' AND ${realOrder}
         ORDER BY g.created_at DESC`,
             [req.user.id, req.user.email]
         );

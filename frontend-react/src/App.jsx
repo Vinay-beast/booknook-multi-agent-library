@@ -1,8 +1,8 @@
-import { Camera } from 'lucide-react';
-import React, { lazy, Suspense, useEffect } from 'react';
-import { Routes, Route, Navigate } from 'react-router-dom';
+import React, { lazy, Suspense, useEffect, useLayoutEffect } from 'react';
+import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import useStore from './store/useStore';
-import { getToken, getWishlist } from './lib/api';
+import { getWishlist } from './lib/api';
+import Modal from './components/Modal';
 
 // Pages
 import LoginPage from './pages/LoginPage';
@@ -27,8 +27,7 @@ const BookSearchWidget = lazy(() => import('./components/widgets/BookSearchWidge
 // ---------- Guards ----------
 function AuthGuard({ children }) {
     const token = useStore(s => s.token);
-    const savedToken = getToken();
-    if (!token && !savedToken) return <Navigate to="/" replace />;
+    if (!token) return <Navigate to="/" replace />;
     return children;
 }
 
@@ -47,71 +46,88 @@ function GuestGuard({ children }) {
 
 // ---------- App shell for authenticated pages ----------
 function Overlays() {
+    const panel = useStore(s => s.panel);
     const active = useStore(s => s.activeBookId);
     const reader = useStore(s => s.readerBookId);
-    const cart = useStore(s => s.cartOpen);
+    const close = useStore(s => s.closePanel);
+    const label = { cart: 'Shopping cart', book: 'Book details', reader: 'Book reader' }[panel];
+    if (!label) return null;
     return (
         <Suspense fallback={null}>
-            {cart && <CartDrawer />}
-            {active && <BookModal key={active} />}
-            {reader && <ReaderModal key={reader} />}
+            <Modal label={label} onClose={() => close(panel)}>
+                {panel === 'cart' && <CartDrawer />}
+                {active && <BookModal key={active} />}
+                {reader && <ReaderModal key={reader} />}
+            </Modal>
         </Suspense>
     );
 }
 
+const widgets = { chat: AIChatWidget, shopping: ShoppingAgentWidget, camera: BookSearchWidget };
 function Widgets() {
-    const chat = useStore(s => s.aiChatOpen);
-    const shopping = useStore(s => s.shoppingAgentOpen);
-    const [camera, setCamera] = React.useState(false);
-    const [visited, setVisited] = React.useState({ chat: false, shopping: false });
+    const panel = useStore(s => s.panel);
+    const [visited, setVisited] = React.useState({});
     useEffect(() => {
-        if (chat || shopping) setVisited(v => ({ chat: v.chat || chat, shopping: v.shopping || shopping }));
-    }, [chat, shopping]);
-    return <>
-        {(chat || visited.chat) && <Suspense fallback={null}><AIChatWidget /></Suspense>}
-        {(shopping || visited.shopping) && <Suspense fallback={null}><ShoppingAgentWidget /></Suspense>}
-        {camera ? <Suspense fallback={null}><BookSearchWidget /></Suspense> :
-            <button title="Visual Book Search" onClick={() => setCamera(true)}
-                className="fixed top-20 right-6 z-40 w-12 h-12 bg-brand-soft border border-brand-gold/30 text-brand-gold rounded-full shadow-lg hover:bg-brand-gold/10 hover:border-brand-gold/60 transition flex items-center justify-center widget-btn">
-                <Camera className="w-5 h-5" />
-            </button>}
-    </>;
+        if (widgets[panel]) setVisited(v => v[panel] ? v : { ...v, [panel]: true });
+    }, [panel]);
+    useEffect(() => {
+        if (!widgets[panel]) return;
+        function outside(e) {
+            if (!e.target.closest('.assistant-panel, [data-widget-trigger]')) {
+                useStore.getState().closePanel(panel);
+            }
+        }
+        document.addEventListener('pointerdown', outside);
+        return () => document.removeEventListener('pointerdown', outside);
+    }, [panel]);
+
+    return Object.entries(widgets).map(([name, Widget]) => (
+        (panel === name || visited[name]) && <Suspense key={name} fallback={null}><Widget /></Suspense>
+    ));
 }
+
 function AppShell({ children }) {
+    const { key, pathname } = useLocation();
+    const token = useStore(s => s.token);
+    const close = useStore(s => s.closePanel);
+    useLayoutEffect(() => {
+        window.scrollTo(0, 0);
+        return () => close();
+    }, [key, close]);
+
+    useEffect(() => {
+        const onEscape = e => {
+            if (e.key === 'Escape' && !document.querySelector('dialog[open]')) close();
+        };
+        document.addEventListener('keydown', onEscape);
+        return () => document.removeEventListener('keydown', onEscape);
+    }, [close]);
+
+    // Home refreshes its own wishlist. Direct catalog links also need saved hearts.
+    useEffect(() => {
+        if (pathname !== '/catalog') return;
+        let active = true;
+        const { wishlistIds, setWishlist } = useStore.getState();
+        getWishlist(token).then(books => {
+            if (active && useStore.getState().wishlistIds === wishlistIds) setWishlist(books);
+        }).catch(() => {});
+        return () => { active = false; };
+    }, [token, pathname]);
+
     return (
         <>
             <Navbar />
-            <main className="min-h-screen bg-brand-dark pt-16">{children}</main>
+            <main className="min-h-screen pt-[6.75rem] lg:pt-16">{children}</main>
             <Overlays />
             <Widgets />
         </>
     );
 }
 
-// ---------- Token bootstrap ----------
-function TokenBootstrap() {
-    const token = useStore(s => s.token);
-    const setAuth = useStore(s => s.setAuth);
-    const setWishlist = useStore(s => s.setWishlist);
-    useEffect(() => {
-        if (!token) {
-            const saved = getToken();
-            if (saved) {
-                const cachedUser = (() => { try { return JSON.parse(localStorage.getItem('user_cache') || 'null'); } catch { return null; } })();
-                setAuth(saved, cachedUser);
-                // Bootstrap wishlist so heart icons show correctly everywhere
-                getWishlist(saved).then(data => { if (getToken() === saved) setWishlist(data); }).catch(() => { });
-            }
-        }
-    }, []);
-    return null;
-}
-
 export default function App() {
 
     return (
         <>
-            <TokenBootstrap />
             <Suspense fallback={<div role="status" className="p-8 text-center">Loading...</div>}>
             <Routes>
                 {/* Public */}
